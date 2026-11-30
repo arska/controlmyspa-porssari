@@ -46,8 +46,9 @@ All policy stays in `scheduling.py`.
    `limit = price of the max_hours-th cheapest hour in the window * (1 + tolerance)`.
    The window is the whole current 14:00-14:00 window, past hours included, so
    expensive leftover hours never count as cheap.
-3. **Incomplete window.** No extra hours unless the known prices reach the end
-   of the window. A price outage therefore falls back to the plain cap.
+3. **Incomplete window.** No extra hours unless every hour of the window is
+   known, past ones included. A price outage, or a start without stored prices
+   before 14:00, therefore falls back to the plain cap.
 4. **Reasons.** A plan using extras says so. "Budget exhausted" is reported only
    when needed hours remain unbooked; `app.py` logs its warning on that basis.
 5. **Settings.** `HEATING_HOURS` goes from 6 to 4 (default and deployment) and

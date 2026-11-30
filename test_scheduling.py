@@ -256,7 +256,7 @@ def test_the_tolerance_also_widens_a_negative_price():
 def test_leftover_hours_are_not_cheap_just_because_the_night_is_over():
     """The reference price is the whole window's, past hours included."""
     night = [10.0] * 8 + [25.0] * 16  # from midnight
-    prices = prices_from(MIDNIGHT, 24, shape=night)
+    prices = prices_from(hour_at(-24), 48, shape=night)
     now = hour_at(9)
     result = scheduling.plan(
         prices, [*heated(0, 4), reading(now, 30.0)], now, policy(max_hours=4)
@@ -271,6 +271,43 @@ def test_an_incomplete_window_allows_no_extra_hours():
     result = evening_plan([10.0] * 24, known_hours=10)
 
     assert len(result.hours) == 4
+
+
+def test_missing_past_hours_allow_no_extra_hours():
+    """The evening before may have been cheaper: a start without stored prices."""
+    prices = prices_from(MIDNIGHT, 24, shape=[10.0])
+    result = scheduling.plan(
+        prices, [reading(hour_at(9), 29.0)], hour_at(9), policy(max_hours=4)
+    )
+
+    assert result.hours_needed > 4
+    assert len(result.hours) == 4
+
+
+@pytest.mark.parametrize(
+    "day",
+    [
+        datetime.datetime(2026, 3, 28, 14, tzinfo=TZ),
+        datetime.datetime(2026, 10, 24, 14, tzinfo=TZ),
+    ],
+    ids=["23 hours", "25 hours"],
+)
+@pytest.mark.parametrize("missing", [0, 1])
+def test_a_clock_change_does_not_hide_or_fake_a_missing_hour(day, missing):
+    """A window across a clock change is an hour shorter or longer."""
+    end = (day + datetime.timedelta(days=1)).astimezone(datetime.UTC)
+    time = day.astimezone(datetime.UTC)
+    prices = {}
+    while time < end:
+        prices[time.astimezone(TZ).isoformat()] = 0.1
+        time += datetime.timedelta(hours=1)
+    if missing:
+        del prices[(day + datetime.timedelta(hours=6)).isoformat()]
+
+    result = scheduling.plan(prices, [reading(day, 25.0)], day, policy(max_hours=4))
+
+    assert result.hours_needed > 4
+    assert len(result.hours) == (4 if missing else result.hours_needed)
 
 
 def test_no_budget_allows_no_extra_hours():

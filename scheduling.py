@@ -93,13 +93,18 @@ def extra_hours_limit(
     """
     start = budget_window_start(now)
     end = start + datetime.timedelta(days=1)
-    times = {k: datetime.datetime.fromisoformat(k) for k in prices}
-    if max(times.values()) < end - datetime.timedelta(hours=1):
+    # In UTC, because a window across a clock change has 23 or 25 hours.
+    start, end = start.astimezone(datetime.UTC), end.astimezone(datetime.UTC)
+    times = {
+        k: datetime.datetime.fromisoformat(k).astimezone(datetime.UTC) for k in prices
+    }
+    window = {k: time for k, time in times.items() if start <= time < end}
+    known_hours = {time.replace(minute=0) for time in window.values()}
+    if len(known_hours) < (end - start) / datetime.timedelta(hours=1):
         return None
-    window = sorted(prices[k] for k, time in times.items() if start <= time < end)
     if not 0 < policy.max_hours <= len(window):
         return None
-    reference = window[policy.max_hours - 1]
+    reference = sorted(prices[k] for k in window)[policy.max_hours - 1]
     return reference + abs(reference) * policy.price_tolerance
 
 
