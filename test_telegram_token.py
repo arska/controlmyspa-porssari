@@ -116,6 +116,14 @@ def test_a_webhook_call_does_not_leak_its_secret(transport):
     assert secret not in str(transport.sent)
 
 
+def test_the_token_is_removed_from_keys_too(transport):
+    """A recorded mapping can have it on either side."""
+    logging.getLogger("app").error("boom", extra={TOKEN: "value"})
+
+    assert '"[Filtered]":"value"' in transport.text("event")
+    assert TOKEN not in transport.text("event")
+
+
 @pytest.mark.parametrize("token", [None, ""])
 def test_events_are_sent_unchanged_without_a_token(transport, monkeypatch, token):
     """Replacing an empty string would garble every event."""

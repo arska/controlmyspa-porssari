@@ -259,7 +259,7 @@ def _without(value: object, secrets: tuple[str, ...]) -> object:
             value = value.replace(secret, "[Filtered]")
         return value
     if isinstance(value, dict):
-        return {k: _without(v, secrets) for k, v in value.items()}
+        return {_without(k, secrets): _without(v, secrets) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_without(v, secrets) for v in value]
     return value
