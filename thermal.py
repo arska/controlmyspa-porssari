@@ -126,17 +126,16 @@ def hours_until(
     """Hours until the pool cools from current_temp to target_temp.
 
     Steps hour by hour so each hour uses its own forecast air temperature.
-    Returns 0.0 when the pool is already at or below the target, or when it
-    can never reach it because the air is warmer.
+    Returns 0.0 when the pool is already at or below the target, and
+    MAX_PREDICTION_HOURS when it does not get there in that time.
     """
     if current_temp <= target_temp:
         return 0.0
     temp = current_temp
     for step in range(MAX_PREDICTION_HOURS):
         outside = outside_at(step)
-        if temp - outside <= 0:
-            return 0.0
-        temp -= cooling_k * (temp - outside)
+        if temp > outside:
+            temp -= cooling_k * (temp - outside)
         if temp <= target_temp:
             return float(step + 1)
     return float(MAX_PREDICTION_HOURS)

@@ -186,6 +186,29 @@ def test_charges_only_the_quarters_actually_heated():
     assert used == pytest.approx(0.5)
 
 
+def test_a_block_is_charged_for_as_long_as_it_heats():
+    """A reading is taken before the setpoint is written.
+
+    So the one at the start still shows the old setpoint, and the one at the
+    end the heating setpoint of the quarter that is over.
+    """
+    start = hour_at(2)
+    quarters = [
+        reading(start + datetime.timedelta(minutes=15 * i, seconds=3), 30.0, desired)
+        for i, desired in enumerate([10.0, 37.0, 37.0, 37.0, 37.0, 10.0])
+    ]
+    quarters.append(reading(start + datetime.timedelta(minutes=7), 30.0, 37.0))
+
+    assert scheduling.heated_hours_in_window(quarters, NOON, 37.0) == 1.0
+
+
+def test_the_last_quarter_of_a_window_is_not_charged_to_the_next():
+    """Its reading is taken just after 14:00."""
+    history = [reading(hour_at(14) + datetime.timedelta(seconds=3), 30.0, 37.0)]
+
+    assert scheduling.heated_hours_in_window(history, hour_at(15), 37.0) == 0
+
+
 def test_a_running_hour_is_not_cancelled_by_its_own_charge():
     """Seen on 2026-11-30 at 02:16: stopped after 15 minutes, charged in full.
 

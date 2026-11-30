@@ -1,13 +1,14 @@
 """Spot price handling: fetching, aggregating and remembering hourly prices.
 
 spot-hinta.fi serves 15-minute prices for today and (from ~14:00) tomorrow.
-These helpers turn that into the hourly (or PRICE_INTERVAL) dict the scheduler
-works with, and decide how long past hours stay in memory for the chart.
+These helpers turn that into the hourly dict the scheduler works with, and
+decide how long past hours stay in memory for the chart.
 """
 
 import collections
 import datetime
 import logging
+import math
 import os
 
 import requests
@@ -18,6 +19,7 @@ FETCH_ERRORS = (requests.exceptions.RequestException, ValueError)
 NOT_FOUND = 404
 TOO_MANY_REQUESTS = 429
 SERVER_ERROR = 500
+QUARTERS_PER_HOUR = 4
 NIGHT_START = 22
 NIGHT_END = 7
 
@@ -78,21 +80,26 @@ def fetch_entries() -> list[dict]:
     return entries
 
 
-def aggregate(entries: list[dict], interval: int) -> dict[str, float]:
-    """Group raw entries by interval boundary, average, and add margin."""
-    slots_per_interval = interval // 15
-    groups: dict[str, list[float]] = collections.defaultdict(list)
+def aggregate(entries: list[dict]) -> dict[str, float]:
+    """Average the quarter-hour entries of each hour and add the margin.
+
+    Entries without a UTC offset or a finite price are dropped: one of them
+    would fail every comparison in the status page and the planner, and stay
+    in the database.
+    """
+    groups: dict[datetime.datetime, list[float]] = collections.defaultdict(list)
     for entry in entries:
         dt = datetime.datetime.fromisoformat(entry["DateTime"])
-        minute = (dt.minute // interval) * interval
-        interval_start = dt.replace(minute=minute, second=0, microsecond=0)
-        groups[interval_start.isoformat()].append(entry["PriceWithTax"])
-    result = {}
-    for time_key, prices in groups.items():
-        if len(prices) == slots_per_interval:
-            hour = datetime.datetime.fromisoformat(time_key).hour
-            result[time_key] = sum(prices) / len(prices) + margin(hour)
-    return result
+        if dt.tzinfo is None or not math.isfinite(entry["PriceWithTax"]):
+            logger.warning("ignoring price entry %r", entry)
+            continue
+        hour = dt.replace(minute=0, second=0, microsecond=0)
+        groups[hour].append(entry["PriceWithTax"])
+    return {
+        hour.isoformat(): sum(prices) / len(prices) + margin(hour.hour)
+        for hour, prices in groups.items()
+        if len(prices) == QUARTERS_PER_HOUR
+    }
 
 
 def within_memory(time_key: str, memory_hours: int) -> bool:

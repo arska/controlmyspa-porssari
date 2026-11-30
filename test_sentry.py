@@ -5,7 +5,9 @@ default. Both are silent, so a renamed call that still runs proves nothing.
 """
 
 import contextlib
+import json
 import logging
+import os
 from unittest.mock import patch
 
 import pytest
@@ -82,6 +84,55 @@ def test_local_variables_named_like_secrets_are_filtered(transport):
     frame_vars = values["stacktrace"]["frames"][-1]["vars"]
     for name in ("password", "token"):
         assert frame_vars[name] == "'[Filtered]'"
+
+
+@pytest.mark.parametrize("name", ["CONTROLMYSPA_PASS", "ADMIN_PASSWORD"])
+def test_configured_secrets_are_removed_wherever_they_are(transport, monkeypatch, name):
+    """The SDK filters names of local variables, not what is inside them."""
+    monkeypatch.setenv(name, SECRET)
+    try:
+        sent = {"email": "a", "value": os.environ[name]}
+        raise ValueError(len(sent))  # noqa: TRY301
+    except ValueError:
+        sentry_sdk.capture_exception()
+
+    assert "email" in str(transport.events())
+    assert SECRET not in str(transport.events())
+
+
+@pytest.mark.parametrize(
+    "secret", ["hunter\\two", 'hunter"two', "hunter'two", "huntärtwo"]
+)
+@pytest.mark.parametrize(
+    "spell", [str, json.dumps, lambda s: json.dumps(s).encode(), str.encode]
+)
+def test_a_secret_is_removed_however_it_is_spelled(
+    transport, monkeypatch, secret, spell
+):
+    """Local variables are sent as their repr, and request bodies are JSON bytes."""
+    monkeypatch.setenv("CONTROLMYSPA_PASS", secret)
+    try:
+        sent = {"email": "a", "value": spell(os.environ["CONTROLMYSPA_PASS"])}
+        raise ValueError(len(sent))  # noqa: TRY301
+    except ValueError:
+        sentry_sdk.capture_exception()
+
+    frames = transport.events()[0]["exception"]["values"][0]["stacktrace"]["frames"]
+    value = frames[-1]["vars"]["sent"]["value"]
+    assert "[Filtered]" in value
+    assert "hunt" not in value
+
+
+def test_a_bearer_token_inside_a_variable_is_removed(transport):
+    """The requests library keeps the headers of a Balboa call in a local variable."""
+    try:
+        sent = {"headers": {"Authorization": "Bearer " + SECRET, "Accept": "x"}}
+        raise ValueError(len(sent))  # noqa: TRY301
+    except ValueError:
+        sentry_sdk.capture_exception()
+
+    assert "Accept" in str(transport.events())
+    assert SECRET not in str(transport.events())
 
 
 def test_request_bodies_cookies_and_addresses_are_not_collected(transport):

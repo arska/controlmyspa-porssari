@@ -20,13 +20,12 @@ Temperature, price and outside-temperature history are persisted to SQLite (opti
 - `heating_schedule` — set of ISO datetime keys for hours to heat (determined by cooling model)
 - `cooling_k` — estimated cooling constant (Newton's law), updated from temperature history
 - `heating_rate` — estimated °C/h, measured from uncapped heating stretches (clamped to 0.8-3.0, default 1.6 until 3 stretches are seen); `HEATING_RATE` overrides it
-- `temperature_history` — in-memory ring buffer of temp readings (`collections.deque(maxlen=1400)`, about a week at 8 readings/hour); each entry records `current_temp`, `desired_temp`, and `outside_temp`. SQLite is the source of truth; on startup the deque is refilled to capacity with the newest rows. It has to be that deep: the estimators need ~5 cooling periods and 3 heating stretches, which 48h of data does not contain, so a shorter backfill leaves every restart on the default constants for days.
+- `temperature_history` — in-memory ring buffer of temp readings (`collections.deque(maxlen=700)`, about a week at 4 readings/hour); each entry records `current_temp`, `desired_temp`, and `outside_temp`. SQLite is the source of truth; on startup the deque is refilled to capacity with the newest rows. It has to be that deep: the estimators need ~5 cooling periods and 3 heating stretches, which 48h of data does not contain, so a shorter backfill leaves every restart on the default constants for days.
 - `manual_override_endtime` — datetime for manual override expiry, and `manual_override_from_device` recording where the override came from (see Manual Override Logic). The end time is the only answer to "is control paused": the GUI banner, Telegram `/status` and `spa_manual_override_seconds_remaining` all read it, so it must never outlive the pause it describes
 - `latest_outside_temp` — most recent outside air temperature (°C), refreshed hourly
-- `cache` — Flask-Caching SimpleCache for pool temps (15min TTL)
 
 Background jobs via APScheduler:
-- `update_prices()` (every 15 min) — fetches spot prices from spot-hinta.fi, aggregates to PRICE_INTERVAL-minute slots and persists them. It does *not* plan: a price outage must not freeze the thermal estimates or stop re-planning
+- `update_prices()` (every 15 min) — fetches spot prices from spot-hinta.fi, averages them to hours and persists them. It does *not* plan: a price outage must not freeze the thermal estimates or stop re-planning
 - `calculate_schedule()` (every 15 min, first run 60s after startup so a reading exists) — estimates cooling/heating rates, predicts when the pool hits TEMP_MIN, picks the cheapest hours before that deadline (HEATING_HOURS per 14:00-14:00 window, charged per quarter-hour actually heated; a pool that needs more may also use hours within PRICE_TOLERANCE of the window's HEATING_HOURS-th cheapest price, once the window's prices are complete). A running hour may still be dropped when the pool no longer needs it or can wait for a cheaper one. Books nothing before the first reading, nothing while within TEMP_DEADBAND of TEMP_HIGH, and nothing while TEMP_MIN is further away than the last known price hour — spot-hinta publishes tomorrow at ~14:00, so waiting is how the cheap hours get seen at all. Blocks are sized from the pool temperature predicted *at the hour they start*, not the current one. Already-booked hours survive a deferral so a block that is about to start is never cancelled.
 - `control()` (every 15 min) — sets spa temperature via ControlMySpa API based on current hour's `heating_schedule` membership
 - `update_weather()` (hourly) — fetches outside air temperature from Open-Meteo for the configured location (default 20900 Turku). Used by the cooling model to predict heat loss rate. Each fetch also re-saves the past `WEATHER_PAST_HOURS` (14 days) into the `weather_readings` table, independent of any spa reading, so a gap shorter than that fills itself on the next success. It must be `past_hours`: Open-Meteo ignores `past_days` once `forecast_hours` is set. `weather_forecast` keeps only the current hour onward.
@@ -52,7 +51,6 @@ HEATING_HOURS=4      # Base heating budget per 14:00-14:00 window
 PRICE_TOLERANCE=0.10 # Needed hours this fraction above the HEATING_HOURS-th cheapest are allowed beyond the budget
 HEATING_RATE         # Optional override for the measured heating rate (°C/h)
 TEMP_DEADBAND=1.0    # Don't book heating while within this many °C of TEMP_HIGH
-PRICE_INTERVAL=60    # Aggregation interval in minutes (15 or 60)
 WEATHER_LAT=60.45    # Latitude for outside-temperature lookup (default: 20900 Turku)
 WEATHER_LON=22.27    # Longitude for outside-temperature lookup (default: 20900 Turku)
 SQLITE_PATH=/data/temperatures.db  # Path to SQLite DB for persistent temp history (disabled if dir missing)
@@ -123,7 +121,7 @@ The spa client is cached between cycles, so a test cannot simulate a changed rea
 
 ## External APIs
 
-1. **spot-hinta.fi** (`https://api.spot-hinta.fi/Today` and `/DayForward`): Returns 15-min interval Nordpool spot prices with tax for Finland. `update_prices()` fetches both endpoints and averages to PRICE_INTERVAL-minute slots.
+1. **spot-hinta.fi** (`https://api.spot-hinta.fi/Today` and `/DayForward`): Returns 15-min interval Nordpool spot prices with tax for Finland. `update_prices()` fetches both endpoints and averages to hours.
 2. **ControlMySpa** (via `controlmyspa` package): Authenticates to `iot.controlmyspa.com`, reads/writes spa temperatures. Retries with exponential backoff (tenacity, up to 10 minutes). `_spa_client()` keeps one logged-in client and calls `refresh()` each cycle, because constructing one costs three sequential calls (login, `/spas/owned`, dashboard) and only the dashboard read carries anything new.
    - **The library is ours**: `arska/controlmyspa`, checked out at `~/dev/controlmyspa`. When the app needs something it does not expose, add it there and release it, rather than reaching for a private or working around it in `app.py`. `api._info` and `_get_info()` were the app's only private accesses; 4.2.0 replaced them with `info` and `refresh()`. Upstream lands first: a library change needs a release, then `pyproject.toml` and `uv lock --refresh-package controlmyspa`, before the app PR that depends on it can merge.
 3. **Open-Meteo** (`https://api.open-meteo.com/v1/forecast`): Free, keyless weather API. `update_weather()` reads `current.temperature_2m` for WEATHER_LAT/WEATHER_LON. On failure the last value is kept.
@@ -146,5 +144,9 @@ spot-hinta.fi follows the same rule in `pricing.fetch_entries()`: a 429, a 5xx, 
 The end time and its origin are kept in the SQLite `settings` table. Change them only through `_set_override()`, or a restart brings back the old ones. A passed end time is loaded too, because the setpoint it left behind would otherwise be a fresh detection.
 
 `cold_mode` is the cold override without an end time, kept in the same table. It does not pause control: it replaces the limits (`_temp_high()`, `_temp_low()`, `_temp_min()`) with 15 and 10, so read the limits through those and not from the environment. A requested override replaces it, a detected one only pauses it. `spa_cold_mode` silences `SpaTooCold`.
+
+`manual_override_temp` is the setpoint a requested override still has to deliver. `control()` repeats it until the spa reports it, because a request made while Balboa is down would otherwise pause control and set nothing. After that the dial is free. `set_temp()` writes under `_override_lock` and gives up when the override state changed since it was called: the newer request writes for itself.
+
+Telegram delivers an update again when the answer takes too long, so `recent_updates` drops repeats. Its URLs have the bot token: log a failed call without the exception, as `_call_telegram()` does.
 
 An end time in the past is cleared as soon as it is seen, so the next dial turn is a fresh detection with its full 12 hours rather than landing in the expiry branch.

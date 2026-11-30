@@ -4,12 +4,14 @@ The database is a real SQLite file and the spa is a mock, as everywhere.
 """
 
 import datetime
+import sqlite3
 import threading
-from types import SimpleNamespace
+import typing
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
+import requests
 
 import app as app_module
 import scheduling
@@ -29,13 +31,14 @@ def forget():
     app_module.store.close()
     app_module.store = storage.Store()
     app_module.temperature_history.clear()
-    app_module.cache.clear()
+    app_module.recent_updates.clear()
     app_module.hourly_prices.clear()
     app_module.heating_schedule = set()
     app_module.manual_override_endtime = datetime.datetime.fromtimestamp(
         0, tz=datetime.UTC
     )
     app_module.manual_override_from_device = False
+    app_module.manual_override_temp = None
     app_module.cold_mode = False
     app_module._spa_api = None  # noqa: SLF001
 
@@ -44,6 +47,33 @@ def restart():
     """Start again on the same database."""
     forget()
     app_module.init_db()
+
+
+class Spa:
+    """A spa that keeps the setpoint it is given, unless Balboa is down."""
+
+    info: typing.ClassVar = {}
+
+    def __init__(self):
+        """Start at the automatic low setpoint."""
+        self.current_temp = 30.0
+        self.setpoint = 10.0
+        self.down = False
+
+    def refresh(self):
+        """Fail like a real request during an outage."""
+        if self.down:
+            raise requests.exceptions.ConnectionError
+
+    @property
+    def desired_temp(self):
+        """Return the setpoint."""
+        return self.setpoint
+
+    @desired_temp.setter
+    def desired_temp(self, value):
+        self.refresh()
+        self.setpoint = value
 
 
 @pytest.fixture(name="spa", autouse=True)
@@ -60,12 +90,17 @@ def spa_fixture(monkeypatch, tmp_path):
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
-    spa = SimpleNamespace(
-        current_temp=30.0, desired_temp=10.0, info={}, refresh=lambda: None
-    )
+    spa = Spa()
+
+    def log_in(*_args):
+        spa.refresh()
+        return spa
+
     with (
-        patch("app.controlmyspa.ControlMySpa", return_value=spa),
+        patch("app.controlmyspa.ControlMySpa", side_effect=log_in),
         patch("app.send_telegram"),
+        patch("tenacity.nap.time.sleep"),
+        patch("app.SPA_RETRY_SECONDS", 0),
     ):
         restart()
         yield spa
@@ -80,12 +115,15 @@ def act(action):
     return response.get_json()
 
 
-def command(text):
+def command(text, update_id=None):
     """Send a command to the bot and return what it answers."""
     app_module.send_telegram.reset_mock()
     app_module.APP.test_client().post(
         "/telegram",
-        json={"message": {"chat": {"id": 123}, "text": text}},
+        json={
+            "update_id": update_id,
+            "message": {"chat": {"id": 123}, "text": text},
+        },
         headers={"X-Telegram-Bot-Api-Secret-Token": app_module.webhook_secret("tok")},
     )
     return " ".join(str(call) for call in app_module.send_telegram.call_args_list)
@@ -162,6 +200,213 @@ def test_overrides_work_without_a_database(monkeypatch):
 
     assert act("cold_unlimited")["override_active"]
     assert not act("disable")["override_active"]
+
+
+# --- A setpoint the spa did not take ---
+
+
+@pytest.mark.parametrize(("action", "setpoint"), [("heat", 36.5), ("cold", 10.5)])
+@pytest.mark.parametrize("restarted", [False, True])
+def test_an_override_asked_for_in_an_outage_is_set_afterwards(
+    spa, action, setpoint, restarted
+):
+    """Balboa is down for a while several times a month."""
+    spa.setpoint = 37.0
+    spa.down = True
+    act(action)
+    spa.down = False
+    if restarted:
+        restart()
+    app_module.control()
+
+    assert spa.setpoint == setpoint
+
+
+def test_a_dial_turned_during_an_override_is_respected(spa):
+    """The setpoint is repeated only until the spa has taken it."""
+    act("heat")
+    app_module.control()
+    spa.setpoint = 38.0
+    app_module.control()
+
+    assert spa.setpoint == 38.0
+
+
+def test_a_plain_pause_sets_nothing(spa):
+    """It has no temperature of its own, nor that of an earlier override."""
+    spa.down = True
+    act("heat")
+    spa.down = False
+    act("enable")
+    app_module.control()
+
+    assert spa.setpoint == 10.0
+
+
+@pytest.mark.parametrize(("then", "setpoint"), [("disable", 10.0), ("cold", 10.5)])
+def test_a_request_stuck_in_retries_gives_way_to_a_newer_one(spa, then, setpoint):
+    """The retries of "heat" must not write after the owner changed their mind."""
+    retries = []
+
+    def change_of_mind(_seconds):
+        if not retries:
+            retries.append(1)
+            spa.down = False
+            act(then)
+
+    spa.down = True
+    with (
+        patch("app.SPA_RETRY_SECONDS", 600),
+        patch("tenacity.nap.time.sleep", side_effect=change_of_mind),
+    ):
+        act("heat")
+
+    assert retries
+    assert spa.setpoint == setpoint
+    app_module.control()
+    assert spa.setpoint == setpoint
+
+
+def test_a_run_that_ends_an_expired_override_still_retries(spa):
+    """Its own change of the state is not a newer request."""
+    spa.setpoint = 36.5
+    app_module.manual_override_endtime = now() - HOUR
+    real = Spa.desired_temp.fset
+    failures = []
+
+    def fail_once(self, value):
+        if not failures:
+            failures.append(1)
+            raise requests.exceptions.ConnectionError
+        real(self, value)
+
+    with (
+        patch("app.SPA_RETRY_SECONDS", 600),
+        patch.object(Spa, "desired_temp", Spa.desired_temp.setter(fail_once)),
+    ):
+        app_module.control()
+
+    assert failures
+    assert spa.setpoint == 10
+
+
+def test_a_request_that_starts_writing_late_gives_way_too(spa):
+    """It was overtaken between changing the state and its first attempt."""
+    real, waiting, go_on = app_module.set_temp, threading.Event(), threading.Event()
+
+    def late_once(*args, **kwargs):
+        if not waiting.is_set():
+            waiting.set()
+            go_on.wait(5)
+        real(*args, **kwargs)
+
+    with patch("app.set_temp", side_effect=late_once):
+        older = threading.Thread(target=act, args=("heat",))
+        older.start()
+        assert waiting.wait(5)
+        act("cold")
+        go_on.set()
+        older.join(5)
+
+    assert spa.setpoint == 10.5
+
+
+def test_a_dial_turned_before_a_retry_is_detected(spa):
+    """Only the setpoint that is being replaced is not a turn of the dial."""
+    spa.setpoint = 37.0
+
+    def turned_meanwhile(self, _value):
+        self.setpoint = 38.0
+        raise requests.exceptions.ConnectionError
+
+    with (
+        patch("app.SPA_RETRY_SECONDS", 600),
+        patch.object(Spa, "desired_temp", Spa.desired_temp.setter(turned_meanwhile)),
+    ):
+        app_module.control()
+
+    assert spa.setpoint == 38.0
+    assert app_module.manual_override_endtime > now()
+    assert app_module.manual_override_from_device
+
+
+def test_a_control_run_does_not_overwrite_a_newer_request(spa):
+    """The request waits for a write that has begun, and then has the last word."""
+    book_this_hour()
+    writing, go_on = threading.Event(), threading.Event()
+    real = Spa.desired_temp.fset
+
+    def slow(self, value):
+        if not writing.is_set():
+            writing.set()
+            go_on.wait(5)
+        real(self, value)
+
+    with patch.object(Spa, "desired_temp", Spa.desired_temp.setter(slow)):
+        job = threading.Thread(target=app_module.control)
+        job.start()
+        writing.wait(5)
+        request = threading.Thread(target=act, args=("cold",))
+        request.start()
+        request.join(0.3)
+        go_on.set()
+        job.join(5)
+        request.join(5)
+
+    assert spa.setpoint == 10.5
+
+
+# --- Telegram delivers at least once ---
+
+
+def test_a_repeated_update_runs_once():
+    """Telegram sends it again when the answer takes too long."""
+    act("heat")
+    command("/override", update_id=7)
+    command("/override", update_id=7)
+
+    assert app_module.manual_override_endtime < now()
+
+
+def test_different_updates_all_run():
+    """Their numbers may go down: Telegram picks a new one after a quiet week."""
+    command("/override", update_id=7)
+    command("/override", update_id=3)
+
+    assert app_module.manual_override_endtime < now()
+
+
+# --- Control does not depend on the database ---
+
+
+def test_control_goes_on_when_the_database_cannot_be_written(spa):
+    """History is worth less than a pool that heats through a price peak."""
+    spa.setpoint = 37.0
+    app_module.store._conn.close()  # noqa: SLF001
+    app_module.store._conn = FullDisk()  # noqa: SLF001
+    app_module.control()
+
+    assert spa.setpoint == 10
+    act("heat")
+    assert spa.setpoint == 36.5
+
+
+class FullDisk:
+    """A connection on a disk without space."""
+
+    def __enter__(self):
+        """Begin."""
+
+    def __exit__(self, *_args):
+        """Give the error on."""
+
+    def executemany(self, *_args):
+        """Fail."""
+        message = "database or disk is full"
+        raise sqlite3.OperationalError(message)
+
+    def close(self):
+        """Do nothing."""
 
 
 # --- The cold override ---
