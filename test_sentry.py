@@ -92,7 +92,7 @@ def test_request_bodies_cookies_and_addresses_are_not_collected(transport):
         client.post(
             "/api/override",
             json={"action": "disable", "note": SECRET},
-            headers={"X-Forwarded-For": ADDRESS},
+            headers={"X-Forwarded-For": ADDRESS, "Authorization": f"Bearer {SECRET}"},
             environ_base={"REMOTE_ADDR": ADDRESS},
         )
 
