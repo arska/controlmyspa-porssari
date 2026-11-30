@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["ruff==0.16.10", "nox", "pylint", "pytest", "pytest-cov"]
+dev = ["ruff==0.17.6", "nox", "pylint", "pytest", "pytest-cov"]
 
 [tool.ruff]
 # Exclude a variety of commonly ignored directories.
@@ -71,6 +71,10 @@ unfixable = ["B"]
 
 # Allow unused variables when underscore-prefixed.
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.flake8-import-conventions.extend-aliases]
+# ruff 0.17 wants `dt`, which is a local variable name all over this code.
+datetime = "datetime"
 
 [tool.ruff.lint.per-file-ignores]
 "test_*.py" = [
