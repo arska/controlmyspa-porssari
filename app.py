@@ -913,7 +913,7 @@ def require_auth(f):  # noqa: ANN001, ANN201
 
 
 @APP.route("/")
-def status() -> str:
+def status() -> flask.Response:
     """WebGUI to show current heating schedule and (cached) pool temperatures."""
     pool = cache.get("pool")
     # Estimate time to reach TEMP_HIGH based on average heating rate
@@ -946,8 +946,10 @@ def status() -> str:
                 ZoneInfo("Europe/Helsinki")
             ) + datetime.timedelta(hours=dh)
 
-    return flask.render_template(
+    nonce = os.urandom(16).hex()
+    page = flask.render_template(
         "index.html",
+        nonce=nonce,
         future_prices=future_prices,
         heating_schedule=heating_schedule,
         api=pool,
@@ -970,6 +972,16 @@ def status() -> str:
         if predicted_deadline
         else None,
     )
+    response = flask.make_response(page)
+    # The page keeps the admin password: no other scripts, nowhere to send it,
+    # and no page around it.
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'nonce-{nonce}';"
+        " style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self';"
+        " base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 @APP.route("/api/override", methods=["POST"])
