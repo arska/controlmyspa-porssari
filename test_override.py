@@ -4,6 +4,7 @@ The database is a real SQLite file and the spa is a mock, as everywhere.
 """
 
 import datetime
+import json
 import sqlite3
 import threading
 import typing
@@ -627,6 +628,11 @@ def test_the_alert_rule_can_see_the_cold_override():
             lambda: app_module._set_cold_mode(on=False),  # noqa: SLF001
             "cold_mode",
         ),
+        (
+            lambda: app_module._set_schedule({"an hour"}),  # noqa: SLF001
+            lambda: app_module._set_schedule(set()),  # noqa: SLF001
+            "heating_schedule",
+        ),
     ],
 )
 def test_the_database_ends_up_with_the_state_in_memory(first, second, key):
@@ -653,6 +659,7 @@ def test_the_database_ends_up_with_the_state_in_memory(first, second, key):
     in_memory = {
         "override_until": app_module.manual_override_endtime.isoformat(),
         "cold_mode": str(int(app_module.cold_mode)),
+        "heating_schedule": json.dumps(sorted(app_module.heating_schedule)),
     }
     assert app_module.store.settings()[key] == in_memory[key]
 

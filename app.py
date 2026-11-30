@@ -113,7 +113,7 @@ manual_override_temp: float | None = None  # pylint: disable=invalid-name
 cold_mode = False  # pylint: disable=invalid-name
 COLD_HIGH = 15
 COLD_LOW = 10
-# Requests and control() change overrides from different threads. Reentrant,
+# Requests and jobs change overrides and the plan from different threads. Reentrant,
 # because the state machine holds it while it changes them.
 _override_lock = threading.RLock()
 # Telegram delivers an update again when the answer takes too long. A set of
@@ -606,9 +606,10 @@ def predict_time_to_temp(target_temp: float, current_temp: float) -> float:
 def _set_schedule(hours: set[str]) -> None:
     """Book these hours, also across a restart."""
     global heating_schedule  # noqa: PLW0603
-    if hours != heating_schedule:
-        heating_schedule = hours
-        store.save_settings({"heating_schedule": json.dumps(sorted(hours))})
+    with _override_lock:
+        if hours != heating_schedule:
+            heating_schedule = hours
+            store.save_settings({"heating_schedule": json.dumps(sorted(hours))})
 
 
 def calculate_schedule() -> None:
