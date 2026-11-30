@@ -111,9 +111,13 @@ spec:
             summary: "Pool temperature has not moved in 12 hours, the gateway may be stuck"
 
         # 33 rather than TEMP_MIN (34), so a single sensor tick below the
-        # target does not page.
+        # target does not page. Quiet during the cold override and for three
+        # days after it: warming up from 12 in cheap hours took 45 to 60 hours
+        # when simulated. max() because a restart starts a new series.
         - alert: SpaTooCold
-          expr: spa_pool_temperature_celsius < 33
+          expr: >
+            spa_pool_temperature_celsius < 33
+            unless on() max_over_time(max(spa_cold_mode)[72h:5m]) > 0
           for: 1h
           labels:
             severity: warning

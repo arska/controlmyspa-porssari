@@ -47,8 +47,10 @@ def cooling_periods(history: list[dict], temp_high: float) -> list[float]:
     measured: list[float] = []
     start_idx = None
     for i, entry in enumerate(history):
+        # Below temp_high but not below the pool, the spa heats to a lower target.
         is_cooling = (
-            entry["desired_temp"] < temp_high and entry.get("outside_temp") is not None
+            entry["desired_temp"] < min(temp_high, entry["current_temp"])
+            and entry.get("outside_temp") is not None
         )
         if not is_cooling:
             if start_idx is not None and start_idx < i - 1:

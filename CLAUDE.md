@@ -35,9 +35,9 @@ Background jobs via APScheduler:
 
 - `GET /` — Web GUI with temp graph, pool status, override toggle, schedule grid
 - `GET /api/temperatures` — JSON: temperature history (incl. `outside_temp` per entry), `outside_history` from the weather table over the same window (the chart's outside line; empty without SQLite), latest `outside_temp`, the measured `cooling_k` and `heating_rate`, + future price schedule with `heating` flag
-- `POST /api/override` — JSON body `{"action": "enable"|"disable"}` to toggle manual override
+- `POST /api/override` — JSON body `{"action": "enable"|"disable"|"heat"|"cold"|"cold_unlimited"}`
 - `GET /api/history?from=&to=&limit=` — JSON: readings, prices and hourly weather read straight from SQLite (not the memory window), for retroactive evaluation. 503 when SQLite is disabled
-- `POST /telegram` — Telegram bot webhook (commands: /status, /override, /heat, /schedule). Telegram proves itself with the `X-Telegram-Bot-Api-Secret-Token` header, a hash of the bot token. The token itself belongs in no URL of ours, and `_before_send()` takes both out of what goes to Sentry, because Telegram's own API has the token in every URL
+- `POST /telegram` — Telegram bot webhook (commands: /status, /override, /heat, /cold, /cold_unlimited, /schedule). Telegram proves itself with the `X-Telegram-Bot-Api-Secret-Token` header, a hash of the bot token. The token itself belongs in no URL of ours, and `_before_send()` takes both out of what goes to Sentry, because Telegram's own API has the token in every URL
 
 ## Environment Variables
 
@@ -140,7 +140,11 @@ spot-hinta.fi follows the same rule in `pricing.fetch_entries()`: a 429, a 5xx, 
 
 `_override_pauses_control()` owns the whole state machine; `set_temp()` just asks it whether to leave the spa alone. Two kinds of override, told apart by `manual_override_from_device`, because they end differently:
 
-- **Detected** — the spa's desired temp is neither TEMP_HIGH nor TEMP_LOW, so somebody turned the dial. Pauses automatic control for 12 hours, *and ends the moment the spa is back on an automatic setpoint*, whoever put it there. Holding the timer for the remaining hours would report a pause that is not happening, which is what `SpaOverrideLeftOn` pages on.
+- **Detected** — the spa's desired temp is neither TEMP_HIGH nor TEMP_LOW, nor a limit of the cold override (a failed write leaves the other mode's setpoint behind), so somebody turned the dial. Pauses automatic control for 12 hours, *and ends the moment the spa is back on an automatic setpoint*, whoever put it there. Holding the timer for the remaining hours would report a pause that is not happening, which is what `SpaOverrideLeftOn` pages on.
 - **Requested** — `/api/override`, `/heat`, `/cold`, Telegram. Runs to its end time regardless of what the spa reports, because the temperature it asks for can be one the detection reads as automatic: `/cold` aims at `TEMP_LOW + 0.5` and `int()` truncates that straight back to TEMP_LOW.
+
+The end time and its origin are kept in the SQLite `settings` table. Change them only through `_set_override()`, or a restart brings back the old ones. A passed end time is loaded too, because the setpoint it left behind would otherwise be a fresh detection.
+
+`cold_mode` is the cold override without an end time, kept in the same table. It does not pause control: it replaces the limits (`_temp_high()`, `_temp_low()`, `_temp_min()`) with 15 and 10, so read the limits through those and not from the environment. A requested override replaces it, a detected one only pauses it. `spa_cold_mode` silences `SpaTooCold`.
 
 An end time in the past is cleared as soon as it is seen, so the next dial turn is a fresh detection with its full 12 hours rather than landing in the expiry branch.

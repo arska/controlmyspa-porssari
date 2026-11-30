@@ -25,6 +25,7 @@ def _reset_state():
         0, tz=datetime.UTC
     )
     app_module.manual_override_from_device = False
+    app_module.cold_mode = False
     app_module.cache.clear()
     app_module.latest_outside_temp = None
     app_module.store = storage.Store()

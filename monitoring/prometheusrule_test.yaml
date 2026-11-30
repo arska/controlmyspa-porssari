@@ -147,6 +147,46 @@ tests:
             exp_annotations:
               summary: "Pool is at 32.5 C, below TEMP_MIN, and has not recovered in an hour"
 
+  - name: a pool kept cold on purpose does not page, also after a restart
+    interval: 5m
+    input_series:
+      - series: 'spa_pool_temperature_celsius{pod="a"}'
+        values: "12x36"
+      - series: 'spa_cold_mode{pod="a"}'
+        values: "1x36"
+      - series: 'spa_pool_temperature_celsius{pod="b"}'
+        values: "_x37 12x36"
+      - series: 'spa_cold_mode{pod="b"}'
+        values: "_x37 1x36"
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: SpaTooCold
+        exp_alerts: []
+      - eval_time: 5h30m
+        alertname: SpaTooCold
+        exp_alerts: []
+
+  # Warming up in cheap hours takes two to three days.
+  - name: a pool has three days to warm up after the cold override
+    interval: 5m
+    input_series:
+      - series: 'spa_pool_temperature_celsius{pod="a"}'
+        values: "12x950"
+      - series: 'spa_cold_mode{pod="a"}'
+        values: "1x12 0x938"
+    alert_rule_test:
+      - eval_time: 72h
+        alertname: SpaTooCold
+        exp_alerts: []
+      - eval_time: 75h
+        alertname: SpaTooCold
+        exp_alerts:
+          - exp_labels:
+              pod: a
+              severity: warning
+            exp_annotations:
+              summary: "Pool is at 12 C, below TEMP_MIN, and has not recovered in an hour"
+
   # Samples every minute, as scraped: the 5m lookback drops sparser samples
   # between points, which resets the 3h pending state.
   - name: prices running out page after 3h

@@ -121,13 +121,19 @@
 <div class="card">
     <h2>Manual Override</h2>
     <div class="override-section">
-        {% if manual_override_endtime > now %}
+        {% if cold_mode or manual_override_endtime > now %}
+            {% if cold_mode %}
+            <span class="override-status active">Cold: {{ cold_low }} to {{ cold_high }}°C until disabled</span>
+            {% endif %}
+            {% if manual_override_endtime > now %}
             <span class="override-status active">Active until {{ manual_override_endtime.strftime('%d.%m.%Y %H:%M') }}</span>
+            {% endif %}
             <button class="btn btn-disable" onclick="toggleOverride('disable')">Disable Override</button>
         {% else %}
             <span class="override-status">Inactive — automatic price-based control</span>
             <button class="btn btn-heat" onclick="toggleOverride('heat')">Keep the pool heated to {{ temp_heat }}°C for 12h</button>
             <button class="btn btn-cold" onclick="toggleOverride('cold')">Keep the pool at {{ temp_low }}°C for 24h</button>
+            <button class="btn btn-cold" onclick="toggleOverride('cold_unlimited')">Keep the pool between {{ cold_low }} and {{ cold_high }}°C until disabled</button>
             <button class="btn btn-enable" onclick="toggleOverride('enable')">Disable automatic control for 12h</button>
         {% endif %}
         {% if heat_estimate_minutes is not none %}
