@@ -31,7 +31,9 @@ spec:
             - name: TEMP_OVERRIDE
               value: "0"
             - name: HEATING_HOURS
-              value: "6"
+              value: "4"
+            - name: PRICE_TOLERANCE
+              value: "0.10"
             - name: TEMP_MIN
               value: "34"
             - name: PRICE_MARGIN_DAY

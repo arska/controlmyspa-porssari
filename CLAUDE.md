@@ -27,7 +27,7 @@ Temperature, price and outside-temperature history are persisted to SQLite (opti
 
 Background jobs via APScheduler:
 - `update_prices()` (every 15 min) — fetches spot prices from spot-hinta.fi, aggregates to PRICE_INTERVAL-minute slots and persists them. It does *not* plan: a price outage must not freeze the thermal estimates or stop re-planning
-- `calculate_schedule()` (every 15 min, first run 60s after startup so a reading exists) — estimates cooling/heating rates, predicts when the pool hits TEMP_MIN, picks the cheapest hours before that deadline (capped by HEATING_HOURS per 14:00-14:00 window). Books nothing before the first reading, nothing while within TEMP_DEADBAND of TEMP_HIGH, and nothing while TEMP_MIN is further away than the last known price hour — spot-hinta publishes tomorrow at ~14:00, so waiting is how the cheap hours get seen at all. Blocks are sized from the pool temperature predicted *at the hour they start*, not the current one. Already-booked hours survive a deferral so a block that is about to start is never cancelled.
+- `calculate_schedule()` (every 15 min, first run 60s after startup so a reading exists) — estimates cooling/heating rates, predicts when the pool hits TEMP_MIN, picks the cheapest hours before that deadline (HEATING_HOURS per 14:00-14:00 window, charged per quarter-hour actually heated; a pool that needs more may also use hours within PRICE_TOLERANCE of the window's HEATING_HOURS-th cheapest price, once the window's prices are complete). A running hour may still be dropped when the pool no longer needs it or can wait for a cheaper one. Books nothing before the first reading, nothing while within TEMP_DEADBAND of TEMP_HIGH, and nothing while TEMP_MIN is further away than the last known price hour — spot-hinta publishes tomorrow at ~14:00, so waiting is how the cheap hours get seen at all. Blocks are sized from the pool temperature predicted *at the hour they start*, not the current one. Already-booked hours survive a deferral so a block that is about to start is never cancelled.
 - `control()` (every 15 min) — sets spa temperature via ControlMySpa API based on current hour's `heating_schedule` membership
 - `update_weather()` (hourly) — fetches outside air temperature from Open-Meteo for the configured location (default 20900 Turku). Used by the cooling model to predict heat loss rate. Each fetch also re-saves the past `WEATHER_PAST_HOURS` (14 days) into the `weather_readings` table, independent of any spa reading, so a gap shorter than that fills itself on the next success. It must be `past_hours`: Open-Meteo ignores `past_days` once `forecast_hours` is set. `weather_forecast` keeps only the current hour onward.
 
@@ -48,7 +48,8 @@ TEMP_HIGH=37         # Temperature during cheap hours
 TEMP_LOW=27          # Temperature during expensive hours
 TEMP_OVERRIDE=0      # If non-zero, overrides all logic with this temp
 TEMP_MIN=34          # Minimum pool temperature — system heats to prevent dropping below this
-HEATING_HOURS=6      # Max heating hours per 14:00-14:00 window (safety cap)
+HEATING_HOURS=4      # Base heating budget per 14:00-14:00 window
+PRICE_TOLERANCE=0.10 # Needed hours this fraction above the HEATING_HOURS-th cheapest are allowed beyond the budget
 HEATING_RATE         # Optional override for the measured heating rate (°C/h)
 TEMP_DEADBAND=1.0    # Don't book heating while within this many °C of TEMP_HIGH
 PRICE_INTERVAL=60    # Aggregation interval in minutes (15 or 60)

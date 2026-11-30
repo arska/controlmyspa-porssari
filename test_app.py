@@ -2347,7 +2347,7 @@ class TestCalculateSchedule:
         },
     )
     def test_schedule_capped_by_budget(self):
-        """Schedule respects HEATING_HOURS safety cap."""
+        """Schedule respects HEATING_HOURS when no extra hour is as cheap."""
         now = datetime.datetime.now(tz=datetime.UTC)
         tz = ZoneInfo("Europe/Helsinki")
         app_module.cooling_k = 0.006
@@ -2366,7 +2366,7 @@ class TestCalculateSchedule:
             dt = (now_local + datetime.timedelta(hours=i)).replace(
                 minute=0, second=0, microsecond=0
             )
-            prices[dt.isoformat()] = 0.01
+            prices[dt.isoformat()] = 0.01 * (i + 1)  # no two hours alike
         app_module.hourly_prices = prices
         app_module.calculate_schedule()
         # Cap at HEATING_HOURS=2 even though model might want more
@@ -2704,6 +2704,36 @@ class TestSchedulingSimulation:
         """Heating stays within HEATING_HOURS over a 14:00-14:00 window."""
         sim = _simulate(33.0)
         assert sim.heating_hours <= 6
+
+    def test_a_cold_pool_gets_the_whole_budget_it_is_charged_for(self):
+        """Like the night of 2026-11-29: six hours charged, about 3.5 heated.
+
+        The pool needs more than the budget and the prices are jagged, so the
+        running hour competes with cheaper ones at every re-plan. Extra hours
+        are off because they would make up for a budget charged wrongly.
+        """
+        shape = [9.7, 11.0, 10.5, 10.5, 10.6, 10.3, 11.6, 16.4] + [25.0] * 16
+        with patch("scheduling.extra_hours_limit", return_value=None):
+            sim = _simulate(
+                26.0, start_hour=14, shape=shape, outside=4.0, cooling_k=0.007
+            )
+        assert 5.5 <= sim.heating_hours <= 6
+
+    def test_a_cold_pool_recovers_over_a_flat_cheap_night(self):
+        """Similarly priced hours carry a cold pool past the base budget."""
+        shape = [10.0] * 8 + [30.0] * 14 + [10.0] * 2
+        with patch.dict("os.environ", {"HEATING_HOURS": "4"}):
+            sim = _simulate(26.0, start_hour=14, hours=18, shape=shape)
+        assert sim.heating_hours > 4
+        assert sim.temp > 35.0
+        assert sim.cost == pytest.approx(sim.heating_hours * 0.10)
+
+    def test_a_cold_pool_does_not_heat_through_a_peak(self):
+        """With only three cheap hours, the fourth is bought and no more."""
+        shape = [10.0] * 3 + [20.0] + [40.0] * 20
+        with patch.dict("os.environ", {"HEATING_HOURS": "4"}):
+            sim = _simulate(24.0, start_hour=14, hours=23, shape=shape)
+        assert 3.5 <= sim.heating_hours <= 4
 
     def test_cost_stays_near_optimal_with_realistic_day_ahead_timing(self):
         """Heating stays near the cheapest hours despite a truncated horizon.

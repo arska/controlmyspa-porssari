@@ -19,11 +19,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 BUDGET_WINDOW_START_HOUR = 14  # spot-hinta publishes tomorrow at ~14:00
+SLOT_MINUTES = 15  # control() runs every 15 minutes, so heating comes in these
+BUDGET_EXHAUSTED = "budget exhausted, pool may drop below TEMP_MIN"
 SIZING_ROUNDS = 3  # sizing and picking settle in one or two; this is the guard
 
 
 @dataclasses.dataclass(frozen=True)
-class Policy:
+class Policy:  # pylint: disable=too-many-instance-attributes
     """Everything the planner needs besides the data itself.
 
     The temperatures and the budget come from configuration; cooling_k,
@@ -33,6 +35,7 @@ class Policy:
     temp_high: float
     temp_min: float
     max_hours: int
+    price_tolerance: float
     deadband: float
     cooling_k: float
     heating_rate: float
@@ -47,25 +50,76 @@ class Plan:
     reason: str
     deadline_hours: float = 0.0
     hours_needed: int = 0
-    budget_used: int = 0
+    budget_used: float = 0.0
+
+
+def budget_window_start(now: datetime.datetime) -> datetime.datetime:
+    """Start of the 14:00-14:00 budget window that `now` falls in."""
+    start = now.replace(
+        hour=BUDGET_WINDOW_START_HOUR, minute=0, second=0, microsecond=0
+    )
+    if now.hour < BUDGET_WINDOW_START_HOUR:
+        start -= datetime.timedelta(days=1)
+    return start
 
 
 def heated_hours_in_window(
     history: list[dict], now: datetime.datetime, temp_high: float
-) -> set[str]:
-    """Distinct hours already heated in the current 14:00-14:00 budget window."""
-    window_start = now.replace(
-        hour=BUDGET_WINDOW_START_HOUR, minute=0, second=0, microsecond=0
-    )
-    if now.hour < BUDGET_WINDOW_START_HOUR:
-        window_start -= datetime.timedelta(days=1)
-    heated: set[str] = set()
+) -> float:
+    """Hours already heated in the current budget window, by the quarter.
+
+    Charging whole hours cancelled a running hour as soon as its first reading
+    used up the budget it was booked on.
+    """
+    window_start = budget_window_start(now)
+    slots: set[datetime.datetime] = set()
     for entry in history:
         entry_time = datetime.datetime.fromisoformat(entry["time"])
         if entry_time >= window_start and entry["desired_temp"] >= temp_high:
-            local = entry_time.astimezone(now.tzinfo)
-            heated.add(local.replace(minute=0, second=0, microsecond=0).isoformat())
-    return heated
+            minute = entry_time.minute // SLOT_MINUTES * SLOT_MINUTES
+            slots.add(entry_time.replace(minute=minute, second=0, microsecond=0))
+    return len(slots) * SLOT_MINUTES / 60
+
+
+def extra_hours_limit(
+    prices: dict[str, float], now: datetime.datetime, policy: Policy
+) -> float | None:
+    """Highest price at which heating may go on beyond the budget.
+
+    Measured against the whole budget window, past hours included: the
+    cheapest of what is left after an unused night can still be a peak. None
+    while the window's prices are incomplete, which is when nothing says what
+    cheap means.
+    """
+    start = budget_window_start(now)
+    end = start + datetime.timedelta(days=1)
+    # In UTC, because a window across a clock change has 23 or 25 hours.
+    start, end = start.astimezone(datetime.UTC), end.astimezone(datetime.UTC)
+    times = {
+        k: datetime.datetime.fromisoformat(k).astimezone(datetime.UTC) for k in prices
+    }
+    window = {k: time for k, time in times.items() if start <= time < end}
+    known_hours = {time.replace(minute=0) for time in window.values()}
+    if len(known_hours) < (end - start) / datetime.timedelta(hours=1):
+        return None
+    if not 0 < policy.max_hours <= len(window):
+        return None
+    reference = sorted(prices[k] for k in window)[policy.max_hours - 1]
+    return reference + abs(reference) * policy.price_tolerance
+
+
+def affordable_hours(
+    wanted: list[str],
+    budget: int,
+    prices: dict[str, float],
+    now: datetime.datetime,
+    policy: Policy,
+) -> list[str]:
+    """Of the wanted hours, cheapest first: the budget, then similar prices."""
+    limit = extra_hours_limit(prices, now, policy)
+    if limit is None:
+        return wanted[:budget]
+    return wanted[:budget] + [k for k in wanted[budget:] if prices[k] <= limit]
 
 
 def candidate_hours(
@@ -198,13 +252,16 @@ def plan(
     ordered, needed = size_and_pick(
         future_prices, now, deadline_hours, current_temp, policy
     )
-    heated = heated_hours_in_window(history, now, policy.temp_high)
-    remaining_budget = max(0, policy.max_hours - len(heated))
-    pick_count = min(needed, remaining_budget)
+    used = heated_hours_in_window(history, now, policy.temp_high)
+    remaining_budget = max(0, math.ceil(policy.max_hours - used))
+    ordered = ordered[:needed]
+    picked = affordable_hours(ordered, remaining_budget, prices, now, policy)
 
     reason = "booked the cheapest hours before the deadline"
     if needed == 0:
         reason = "within the deadband of the target"
-    elif needed > remaining_budget:
-        reason = "budget exhausted, pool may drop below TEMP_MIN"
-    return Plan(set(ordered[:pick_count]), reason, deadline_hours, needed, len(heated))
+    elif len(picked) < len(ordered):
+        reason = BUDGET_EXHAUSTED
+    elif len(picked) > remaining_budget:
+        reason = "booked similarly priced hours beyond the budget"
+    return Plan(set(picked), reason, deadline_hours, needed, used)
