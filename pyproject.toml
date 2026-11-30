@@ -9,7 +9,7 @@ dependencies = [
     "python-dotenv",
     "requests",
     "Flask-Caching",
-    "sentry-sdk[flask]<3",  # 3.0 removed start_transaction()
+    "sentry-sdk[flask]<4",  # 3.0 removed start_transaction()
     "tenacity",
     "prometheus-client>=0.26.0",
 ]
