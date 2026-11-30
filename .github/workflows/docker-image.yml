@@ -6,59 +6,84 @@ on:
   pull_request:
     branches: [main]
 
+# Two runs for main would overwrite each other's image and manifests, the older
+# one last. They wait for each other instead.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     name: "run nox"
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          python-version: "3.14"
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.15"
       - name: Lint and test with nox
-        run: uvx nox -s ruff pylint tests
+        run: uv run --frozen nox -s ruff pylint tests
 
   smoke:
     runs-on: ubuntu-latest
     name: "docker smoke test"
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          python-version: "3.14"
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.15"
       # Builds the image and runs it: an image that cannot start must never
       # reach the cluster, where it only shows up as a rollout timing out.
       - name: Build and run the image
-        run: uvx nox -s docker
+        run: uv run --frozen nox -s docker
 
   alerts:
     runs-on: ubuntu-latest
     name: "alert rule tests"
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          python-version: "3.14"
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.15"
       # Rules are applied with the app; one that cannot fire is worse than none.
       - name: Test the alert rules with promtool
-        run: uvx nox -s alerts
+        run: uv run --frozen nox -s alerts
 
   build:
+    # :main is what a restarted pod pulls, so it is not written before the gates.
+    needs: [test, smoke, alerts]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Check out the repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # Written out rather than through a wrapper action: Renovate only updates
       # actions named here, and cresh-io/action-docker-image-build-tag-push
       # stopped updating its own in 2023.
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
           # deploy/deployment.yaml pulls :main
@@ -66,10 +91,11 @@ jobs:
             type=ref,event=branch
             type=ref,event=pr
             type=sha
-      - uses: docker/build-push-action@v7
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          push: true
+          push: ${{ github.event_name == 'push' }}
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -77,17 +103,17 @@ jobs:
           cache-to: type=gha,mode=max
 
   deploy:
-    needs: [test, smoke, alerts, build]
+    needs: [build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install sops
-        uses: nhedger/setup-sops@v3
-      - name: Install age
-        uses: alessiodionisi/setup-age-action@v1.4.0
+        uses: nhedger/setup-sops@18e52f363488ed469d2e1855e542a1c651743bba # v3
       - name: Install oc CLI
-        uses: redhat-actions/openshift-tools-installer@v3
+        uses: redhat-actions/openshift-tools-installer@bf1d8fd8fa963cff1d33688473e51f948748991e # v3
         with:
           oc: "4"
           skip_cache: true
@@ -102,9 +128,14 @@ jobs:
           OPENSHIFT_TOKEN: ${{ secrets.OPENSHIFT_TOKEN }}
           OPENSHIFT_SERVER: ${{ secrets.OPENSHIFT_SERVER }}
           OPENSHIFT_NAMESPACE: ${{ vars.OPENSHIFT_NAMESPACE }}
+          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           oc login --token="$OPENSHIFT_TOKEN" --server="$OPENSHIFT_SERVER"
           oc project "$OPENSHIFT_NAMESPACE"
+          # The image that passed the gates, not whatever :main is by then. Each
+          # build has its commit in a label, so the digest is new each time and
+          # the pod restarts, which also picks up a changed secret.
+          sed -i "s#\(controlmyspa-porssari\):main#\1@${DIGEST:?}#" deploy/deployment.yaml
+          grep -q "controlmyspa-porssari@sha256:" deploy/deployment.yaml
           oc apply -f deploy/ --server-side --force-conflicts
-          oc rollout restart deployment/controlmyspa-porssari
           oc rollout status deployment/controlmyspa-porssari --timeout=120s
