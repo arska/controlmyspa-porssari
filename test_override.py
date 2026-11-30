@@ -4,6 +4,7 @@ The database is a real SQLite file and the spa is a mock, as everywhere.
 """
 
 import datetime
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -297,6 +298,52 @@ def test_the_alert_rule_can_see_the_cold_override():
 
     assert "spa_cold_mode 1.0" in client.get("/metrics").text
     assert "spa_manual_override_seconds_remaining 0.0" in client.get("/metrics").text
+
+
+# --- Requests and the control job run in different threads ---
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "key"),
+    [
+        (
+            lambda: app_module._set_override(now() + HOUR),  # noqa: SLF001
+            app_module._clear_override,  # noqa: SLF001
+            "override_until",
+        ),
+        (
+            lambda: app_module._set_cold_mode(on=True),  # noqa: SLF001
+            lambda: app_module._set_cold_mode(on=False),  # noqa: SLF001
+            "cold_mode",
+        ),
+    ],
+)
+def test_the_database_ends_up_with_the_state_in_memory(first, second, key):
+    """A slow write must not land after the one of a later change."""
+    save = app_module.store.save_settings
+    writing, go_on = threading.Event(), threading.Event()
+
+    def slow_once(settings):
+        if not writing.is_set():
+            writing.set()
+            go_on.wait(5)
+        save(settings)
+
+    with patch.object(app_module.store, "save_settings", side_effect=slow_once):
+        threads = [threading.Thread(target=first), threading.Thread(target=second)]
+        threads[0].start()
+        writing.wait(5)
+        threads[1].start()
+        threads[1].join(0.3)  # done here only if nothing holds it back
+        go_on.set()
+        for thread in threads:
+            thread.join(5)
+
+    in_memory = {
+        "override_until": app_module.manual_override_endtime.isoformat(),
+        "cold_mode": str(int(app_module.cold_mode)),
+    }
+    assert app_module.store.settings()[key] == in_memory[key]
 
 
 # --- What the cold override must not disturb ---

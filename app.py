@@ -103,6 +103,9 @@ manual_override_from_device = False  # pylint: disable=invalid-name
 cold_mode = False  # pylint: disable=invalid-name
 COLD_HIGH = 15
 COLD_LOW = 10
+# Requests and control() change overrides from different threads. Reentrant,
+# because the state machine holds it while it changes them.
+_override_lock = threading.RLock()
 
 SCHEDULE_START_DELAY = 60  # seconds; long enough for the first reading to land
 FORECAST_HOURS = 48  # how far the chart's predicted temperature runs
@@ -716,9 +719,11 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
                     pool["current_temp"],
                     pool["desired_temp"],
                 )
-                if not skip_override_detection and _override_pauses_control(
-                    pool["desired_temp"]
-                ):
+                with _override_lock:
+                    paused = not skip_override_detection and (
+                        _override_pauses_control(pool["desired_temp"])
+                    )
+                if paused:
                     return
 
                 if pool["desired_temp"] != float(temp):
@@ -744,16 +749,20 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
 def _set_override(endtime: datetime.datetime, *, from_device: bool = False) -> None:
     """Pause automatic control until `endtime`, also across a restart."""
     global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
-    if (endtime, from_device) == (manual_override_endtime, manual_override_from_device):
-        return  # control() clears an override that is not there every cycle
-    manual_override_endtime = endtime
-    manual_override_from_device = from_device
-    store.save_settings(
-        {
-            "override_until": endtime.isoformat(),
-            "override_from_device": str(int(from_device)),
-        }
-    )
+    with _override_lock:
+        if (endtime, from_device) == (
+            manual_override_endtime,
+            manual_override_from_device,
+        ):
+            return  # control() clears an override that is not there every cycle
+        manual_override_endtime = endtime
+        manual_override_from_device = from_device
+        store.save_settings(
+            {
+                "override_until": endtime.isoformat(),
+                "override_from_device": str(int(from_device)),
+            }
+        )
 
 
 def _clear_override() -> None:
@@ -764,13 +773,14 @@ def _clear_override() -> None:
 def _set_cold_mode(*, on: bool) -> None:
     """Switch between the cold and the normal limits, also across a restart."""
     global cold_mode, heating_schedule  # noqa: PLW0603
-    if on == cold_mode:
-        return
-    cold_mode = on
-    store.save_settings({"cold_mode": str(int(on))})
-    # Booked for the other limits, and a deferred plan would keep them.
-    heating_schedule = set()
-    calculate_schedule()
+    with _override_lock:
+        if on == cold_mode:
+            return
+        cold_mode = on
+        store.save_settings({"cold_mode": str(int(on))})
+        # Booked for the other limits, and a deferred plan would keep them.
+        heating_schedule = set()
+        calculate_schedule()
 
 
 def _override_active() -> bool:
