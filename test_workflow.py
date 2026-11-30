@@ -20,27 +20,28 @@ def test_every_action_is_pinned_to_a_commit():
     assert [u for u in uses if not re.search(r"@[0-9a-f]{40}$", u)] == []
 
 
-def test_only_the_build_may_write_and_only_packages():
-    """The other jobs run other people's code."""
+def test_only_the_publisher_may_write_and_it_runs_no_tools():
+    """The other jobs run other people's code, with a token that can only read."""
     assert WORKFLOW["permissions"] == {"contents": "read"}
-    allowed = {
-        name: job["permissions"] for name, job in JOBS.items() if "permissions" in job
-    }
-    assert allowed == {"build": {"contents": "read", "packages": "write"}}
+    allowed = {n: job["permissions"] for n, job in JOBS.items() if "permissions" in job}
+    assert allowed == {"publish": {"packages": "write"}}
+    publish = JOBS["publish"]
+    assert publish["if"] == "github.event_name == 'push'"
+    actions = {s["uses"].split("@")[0] for s in publish["steps"] if "uses" in s}
+    assert actions == {"actions/download-artifact", "docker/login-action"}
+    commands = " ".join(s.get("run", "") for s in publish["steps"])
+    assert not re.search(r"\b(uv|uvx|nox|python|docker run|docker build)\b", commands)
 
 
 def test_what_is_published_is_the_image_that_was_started():
     """A second build can differ: its base images are mutable tags."""
-    assert set(JOBS["build"]["needs"]) == set(JOBS) - {"build", "deploy"}
-    steps = JOBS["build"]["steps"]
-    builds = [s for s in steps if "build-push-action" in s.get("uses", "")]
-    assert [(b["with"]["load"], b["with"]["push"]) for b in builds] == [(True, False)]
-    names = [s.get("id") for s in steps]
-    assert names.index("image") < names.index("smoke") < names.index("push")
-    assert TEXT.count("docker push") == 1
-    (login,) = [i for i, s in enumerate(steps) if "login-action" in s.get("uses", "")]
-    assert names.index("smoke") < login < names.index("push")
-    assert steps[names.index("push")]["if"] == "github.event_name == 'push'"
+    assert set(JOBS["build"]["needs"]) == {"test", "alerts"}
+    assert JOBS["publish"]["needs"] == ["build"]
+    assert JOBS["deploy"]["needs"] == ["publish"]
+    builds = re.findall(r"uses: docker/build-push-action", TEXT)
+    assert len(builds) == 1
+    ids = [s.get("id") for s in JOBS["build"]["steps"]]
+    assert ids.index("image") < ids.index("smoke") < ids.index("save")
 
 
 def test_runs_wait_for_each_other():
