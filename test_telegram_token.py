@@ -29,10 +29,12 @@ class RecordingTransport(Transport):
 
     def capture_envelope(self, envelope):
         """Record each item of the envelope."""
+        self.sent.append(("headers", str(envelope.headers)))
         self.sent += [(i.type, i.payload.get_bytes().decode()) for i in envelope.items]
 
     def text(self, kind):
         """Return everything sent as one type."""
+        sentry_sdk.flush()
         return "".join(text for sent_kind, text in self.sent if sent_kind == kind)
 
 
@@ -80,16 +82,16 @@ def test_a_sent_message_does_not_leak_the_token(transport):
     server = http.server.HTTPServer(("127.0.0.1", 0), OkHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        with sentry_sdk.start_transaction(name="job"):
+        with app_module.job_span("job"):
             send_through(f"http://127.0.0.1:{server.server_port}")
             logging.getLogger("app").error("boom")
     finally:
         server.shutdown()
         server.server_close()
 
-    for kind in ("transaction", "event"):
+    for kind in ("span", "event"):
         assert "/sendMessage" in transport.text(kind)  # the call was recorded
-        assert TOKEN not in transport.text(kind)
+    assert TOKEN not in str(transport.sent)
 
 
 def test_a_failed_message_does_not_leak_the_token(transport):
@@ -97,13 +99,14 @@ def test_a_failed_message_does_not_leak_the_token(transport):
     send_through("http://127.0.0.1:9")
 
     assert "/sendMessage" in transport.text("event")
-    assert TOKEN not in transport.text("event")
+    assert TOKEN not in str(transport.sent)
 
 
 def test_a_request_to_the_old_webhook_does_not_leak_the_token(transport):
     """Telegram uses the old URL until the new one is registered."""
     app_module.APP.test_client().post(f"/telegram/{TOKEN}", json={})
 
+    assert "/telegram/" in transport.text("span")
     assert TOKEN not in str(transport.sent)
 
 
@@ -112,7 +115,7 @@ def test_a_webhook_call_does_not_leak_its_secret(transport):
     secret = app_module.webhook_secret(TOKEN)
     post_status({"X-Telegram-Bot-Api-Secret-Token": secret})
 
-    assert "X-Telegram-Bot-Api-Secret-Token" in transport.text("transaction")
+    assert "x-telegram-bot-api-secret-token" in transport.text("span").lower()
     assert secret not in str(transport.sent)
 
 

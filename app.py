@@ -277,17 +277,6 @@ def _before_send(event: dict, _hint: dict) -> dict:
     return _without(event, (token, webhook_secret(token))) if token else event
 
 
-def sentry_options() -> dict:
-    """Return the Sentry settings."""
-    return {
-        "before_send": _before_send,
-        "before_send_transaction": _before_send,
-        "integrations": [FlaskIntegration()],
-        "enable_tracing": True,
-        "traces_sample_rate": 0.8,
-    }
-
-
 def _split_hourly_weather(
     times: list[str], temps: list[float | None], now: datetime.datetime
 ) -> tuple[dict[str, float], dict[str, float]]:
@@ -324,6 +313,8 @@ def sentry_options() -> dict:
         "terms": ["forwarded", "-ip", "remote-", "via", "-user"],
     }
     return {
+        "before_send": _before_send,
+        "before_send_span": _before_send,
         "integrations": [
             FlaskIntegration(),
             LoggingIntegration(event_level=logging.ERROR, level=None),
