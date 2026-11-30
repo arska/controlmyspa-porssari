@@ -27,6 +27,7 @@ from controlmyspa import SpaOfflineError
 from dotenv import load_dotenv
 from flask_caching import Cache
 from sentry_sdk.integrations.flask import FlaskIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import metrics
@@ -311,6 +312,41 @@ def _split_hourly_weather(
     return past, forecast
 
 
+def sentry_options() -> dict:
+    """Return the Sentry settings, narrower than the 3.x defaults.
+
+    Without event_level an ERROR record never becomes an event, and without
+    data_collection the SDK sends request bodies, cookies, client addresses
+    and unfiltered local variables.
+    """
+    private = {
+        "mode": "denylist",
+        "terms": ["forwarded", "-ip", "remote-", "via", "-user"],
+    }
+    return {
+        "integrations": [
+            FlaskIntegration(),
+            LoggingIntegration(event_level=logging.ERROR, level=None),
+        ],
+        "traces_sample_rate": 0.8,
+        "data_collection": {
+            "user_info": False,
+            "http_bodies": [],
+            "cookies": {"mode": "off"},
+            "http_headers": {"request": private},
+            "url_query_params": private,
+            "stack_frame_variables": {"mode": "denylist"},
+        },
+    }
+
+
+def job_span(name: str) -> sentry_sdk.traces.Span:
+    """Start a trace of its own for a job, even when a request started it."""
+    return sentry_sdk.start_span(
+        name=name, attributes={"sentry.op": "task"}, parent_span=None
+    )
+
+
 def update_weather() -> None:
     """Fetch current outside temperature and hourly forecast.
 
@@ -321,7 +357,7 @@ def update_weather() -> None:
     """
     global latest_outside_temp, weather_forecast  # noqa: PLW0603
     with (
-        sentry_sdk.start_transaction(op="task", name="Update Weather"),
+        job_span("Update Weather"),
         APP.app_context(),
     ):
         try:
@@ -366,7 +402,7 @@ def update_prices() -> None:
     """
     global hourly_prices  # noqa: PLW0603
     with (
-        sentry_sdk.start_transaction(op="task", name="Update Prices"),
+        job_span("Update Prices"),
         APP.app_context(),
     ):
         try:
@@ -530,7 +566,7 @@ def calculate_schedule() -> None:
 
 def control(*, skip_override_detection: bool = False) -> None:
     """Set the pool temperature based on the price-optimized heating schedule."""
-    with sentry_sdk.start_transaction(op="task", name="Update Controlmyspa"):
+    with job_span("Update Controlmyspa"):
         tz = ZoneInfo("Europe/Helsinki")
         current_hour = datetime.datetime.now(tz).replace(
             minute=0, second=0, microsecond=0
