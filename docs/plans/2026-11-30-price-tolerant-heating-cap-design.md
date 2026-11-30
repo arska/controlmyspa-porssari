@@ -70,9 +70,9 @@ start-count limits must still hold. Update README, CLAUDE.md and
 
 ## Known limits
 
-- Counting slots can overcharge up to 15 minutes per block, because heating
-  starts and stops about 8 minutes past the hour. Summing exact durations would
-  leave fractions that could start another hour.
+- Counting slots overcharges a block by 15 minutes. `set_temp()` records the
+  reading before it writes the setpoint, so the reading at the end of a block
+  still shows the heating setpoint and charges the slot that follows.
 - Two simulated recoveries do not model the control lag or sensor delay.
 - Below TEMP_MIN the planner still waits for the cheapest published hours, so
   `SpaTooCold` can still fire during an expensive recovery.
