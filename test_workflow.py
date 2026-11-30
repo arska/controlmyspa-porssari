@@ -29,11 +29,18 @@ def test_only_the_build_may_write_and_only_packages():
     assert allowed == {"build": {"contents": "read", "packages": "write"}}
 
 
-def test_nothing_is_published_before_the_gates_or_from_a_pull_request():
-    """A restarted pod pulls :main, whatever the gates said."""
+def test_what_is_published_is_the_image_that_was_started():
+    """A second build can differ: its base images are mutable tags."""
     assert set(JOBS["build"]["needs"]) == set(JOBS) - {"build", "deploy"}
-    (push,) = [s for s in JOBS["build"]["steps"] if s.get("id") == "push"]
-    assert push["with"]["push"] == "${{ github.event_name == 'push' }}"
+    steps = JOBS["build"]["steps"]
+    builds = [s for s in steps if "build-push-action" in s.get("uses", "")]
+    assert [(b["with"]["load"], b["with"]["push"]) for b in builds] == [(True, False)]
+    names = [s.get("id") for s in steps]
+    assert names.index("image") < names.index("smoke") < names.index("push")
+    assert TEXT.count("docker push") == 1
+    (login,) = [i for i, s in enumerate(steps) if "login-action" in s.get("uses", "")]
+    assert names.index("smoke") < login < names.index("push")
+    assert steps[names.index("push")]["if"] == "github.event_name == 'push'"
 
 
 def test_runs_wait_for_each_other():

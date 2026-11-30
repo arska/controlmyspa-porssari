@@ -1,5 +1,6 @@
 """Nox sessions for linting, formatting, and testing."""
 
+import os
 import time
 import urllib.error
 import urllib.request
@@ -132,10 +133,13 @@ def docker(session: nox.Session) -> None:
     built fine and died on import. So the container is actually run, and the
     status page -- the same path the readiness probe hits -- must answer.
     """
-    session.run("docker", "build", "-t", IMAGE, ".", external=True)
+    # CI has built the one it is about to push.
+    image = os.environ.get("SMOKE_IMAGE", IMAGE)
+    if image == IMAGE:
+        session.run("docker", "build", "-t", IMAGE, ".", external=True)
     # Cheap first: a missing module fails here with a readable traceback.
     session.run(
-        "docker", "run", "--rm", IMAGE, "python", "-c", "import app", external=True
+        "docker", "run", "--rm", image, "python", "-c", "import app", external=True
     )
 
     session.run(
@@ -158,7 +162,7 @@ def docker(session: nox.Session) -> None:
         "TEMP_LOW=10",
         "--env",
         "SQLITE_PATH=/nonexistent/temperatures.db",
-        IMAGE,
+        image,
         external=True,
     )
     try:

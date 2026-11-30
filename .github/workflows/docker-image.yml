@@ -29,21 +29,6 @@ jobs:
       - name: Lint and test with nox
         run: uv run --frozen nox -s ruff pylint tests
 
-  smoke:
-    runs-on: ubuntu-latest
-    name: "docker smoke test"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          python-version: "3.15"
-      # Builds the image and runs it: an image that cannot start must never
-      # reach the cluster, where it only shows up as a rollout timing out.
-      - name: Build and run the image
-        run: uv run --frozen nox -s docker
-
   alerts:
     runs-on: ubuntu-latest
     name: "alert rule tests"
@@ -60,7 +45,7 @@ jobs:
 
   build:
     # :main is what a restarted pod pulls, so it is not written before the gates.
-    needs: [test, smoke, alerts]
+    needs: [test, alerts]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -76,12 +61,6 @@ jobs:
       # actions named here, and cresh-io/action-docker-image-build-tag-push
       # stopped updating its own in 2023.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: github.event_name == 'push'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
@@ -91,16 +70,43 @@ jobs:
             type=ref,event=branch
             type=ref,event=pr
             type=sha
-      - id: push
+      - id: image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          push: ${{ github.event_name == 'push' }}
+          load: true
+          push: false
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # The image that is pushed is the one that was started: an image that
+      # cannot start must never reach the cluster, where it only shows up as a
+      # rollout timing out.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.15"
+      - id: smoke
+        name: Run the image
+        env:
+          SMOKE_IMAGE: ${{ steps.image.outputs.imageid }}
+        run: uv run --frozen nox -s docker
+      # Only now, so that nothing above runs beside the credential.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        if: github.event_name == 'push'
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          docker push --all-tags "$IMAGE"
+          ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:main")
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
 
   deploy:
     needs: [build]
