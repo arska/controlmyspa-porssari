@@ -242,7 +242,7 @@ requires-dist = [
     { name = "prometheus-client", specifier = ">=0.26.0" },
     { name = "python-dotenv" },
     { name = "requests" },
-    { name = "sentry-sdk", extras = ["flask"] },
+    { name = "sentry-sdk", extras = ["flask"], specifier = "<3" },
     { name = "tenacity" },
 ]
 
