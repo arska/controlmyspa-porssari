@@ -5,6 +5,7 @@ default. Both are silent, so a renamed call that still runs proves nothing.
 """
 
 import contextlib
+import json
 import logging
 import os
 from unittest.mock import patch
@@ -90,8 +91,8 @@ def test_configured_secrets_are_removed_wherever_they_are(transport, monkeypatch
     """The SDK filters names of local variables, not what is inside them."""
     monkeypatch.setenv(name, SECRET)
     try:
-        json = {"email": "a", "value": os.environ[name]}
-        raise ValueError(len(json))  # noqa: TRY301
+        sent = {"email": "a", "value": os.environ[name]}
+        raise ValueError(len(sent))  # noqa: TRY301
     except ValueError:
         sentry_sdk.capture_exception()
 
@@ -99,19 +100,27 @@ def test_configured_secrets_are_removed_wherever_they_are(transport, monkeypatch
     assert SECRET not in str(transport.events())
 
 
-def test_a_secret_that_is_written_differently_in_code_is_removed(
-    transport, monkeypatch
+@pytest.mark.parametrize(
+    "secret", ["hunter\\two", 'hunter"two', "hunter'two", "huntärtwo"]
+)
+@pytest.mark.parametrize(
+    "spell", [str, json.dumps, lambda s: json.dumps(s).encode(), str.encode]
+)
+def test_a_secret_is_removed_however_it_is_spelled(
+    transport, monkeypatch, secret, spell
 ):
-    """Local variables are sent as their repr, which doubles a backslash."""
-    monkeypatch.setenv("CONTROLMYSPA_PASS", "hunter\\two")
+    """Local variables are sent as their repr, and request bodies are JSON bytes."""
+    monkeypatch.setenv("CONTROLMYSPA_PASS", secret)
     try:
-        json = {"email": "a", "value": os.environ["CONTROLMYSPA_PASS"]}
-        raise ValueError(len(json))  # noqa: TRY301
+        sent = {"email": "a", "value": spell(os.environ["CONTROLMYSPA_PASS"])}
+        raise ValueError(len(sent))  # noqa: TRY301
     except ValueError:
         sentry_sdk.capture_exception()
 
     frames = transport.events()[0]["exception"]["values"][0]["stacktrace"]["frames"]
-    assert frames[-1]["vars"]["json"] == {"email": "'a'", "value": "'[Filtered]'"}
+    value = frames[-1]["vars"]["sent"]["value"]
+    assert "[Filtered]" in value
+    assert "hunt" not in value
 
 
 def test_a_bearer_token_inside_a_variable_is_removed(transport):

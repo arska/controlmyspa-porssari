@@ -12,6 +12,7 @@ import functools
 import hashlib
 import hmac
 import http
+import json
 import logging
 import os
 import threading
@@ -341,6 +342,20 @@ def _without(value: object, secrets: tuple[str, ...]) -> object:
     return value
 
 
+def _spellings(secret: str) -> set[str]:
+    """Return how a secret looks in local variables and in JSON bodies.
+
+    Variables are sent as their repr, which escapes some characters, and so
+    does JSON. Both can apply.
+    """
+    found = set()
+    for text in (secret, json.dumps(secret)[1:-1]):
+        found |= {text, repr(text)[1:-1], repr(text.encode())[2:-1]}
+        # Quotes around it can change which ones are escaped.
+        found |= {s.replace("'", "\\'") for s in found}
+    return found
+
+
 def _before_send(event: dict, _hint: dict) -> dict:
     """Keep credentials out of Sentry, wherever in an event they are.
 
@@ -353,9 +368,7 @@ def _before_send(event: dict, _hint: dict) -> dict:
     secrets = [value for name in names if (value := os.getenv(name))]
     if token := os.getenv("TELEGRAM_BOT_TOKEN"):
         secrets.append(webhook_secret(token))
-    # Local variables are sent as their repr, which doubles a backslash.
-    secrets += [repr(secret)[1:-1] for secret in secrets]
-    return _without(event, tuple(secrets))
+    return _without(event, tuple(s for secret in secrets for s in _spellings(secret)))
 
 
 def _split_hourly_weather(
