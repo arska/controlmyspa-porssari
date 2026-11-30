@@ -15,6 +15,7 @@ import http
 import logging
 import os
 import threading
+import weakref
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -29,6 +30,7 @@ from dotenv import load_dotenv
 from sentry_sdk.integrations.flask import FlaskIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.serving import WSGIRequestHandler
 
 import metrics
 import pricing
@@ -766,10 +768,12 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
                     target = _setpoint(
                         pool["desired_temp"], temp, requested=skip_override_detection
                     )
-                    # What was just detected is not a newer request.
-                    state = _override_state()
                     if target is None:
                         return
+                    # A retry must not take the setpoint an ended override left
+                    # behind for a new turn of the dial.
+                    state, temp = _override_state(), target
+                    skip_override_detection = True
                     if pool["desired_temp"] != float(target):
                         api.desired_temp = float(target)
                         APP.logger.info("set desired temp %s", target)
@@ -1271,7 +1275,7 @@ def api_history() -> flask.Response:
     if not history_lock.acquire(blocking=False):  # pylint: disable=consider-using-with
         return flask.jsonify({"error": "busy, try again"}), 503
     try:
-        return flask.jsonify(
+        response = flask.jsonify(
             {
                 "from": start.isoformat(),
                 "to": end.isoformat(),
@@ -1282,8 +1286,13 @@ def api_history() -> flask.Response:
                 "weather": store.weather_between(start, end),
             }
         )
-    finally:
+    except BaseException:
         history_lock.release()
+        raise
+    # The answer is in memory until the client has read it. Not call_on_close():
+    # Werkzeug skips it when the connection is reset.
+    weakref.finalize(response, history_lock.release)
+    return response
 
 
 def _parse_utc(text: str | None, default: datetime.datetime) -> datetime.datetime:
@@ -1488,6 +1497,21 @@ def _handle_telegram_schedule(chat_id: str) -> None:
     send_telegram("\n".join(lines), chat_id=chat_id)
 
 
+class RequestHandler(WSGIRequestHandler):
+    """Drop a connection that stalls while reading or writing."""
+
+    timeout = 60
+
+
+def serve() -> None:
+    """Serve requests until the process ends."""
+    APP.run(
+        host="0.0.0.0",  # noqa: S104
+        port=int(os.environ.get("PORT", "8080")),
+        request_handler=RequestHandler,
+    )
+
+
 if __name__ == "__main__":
     load_dotenv()
     sentry_sdk.init(
@@ -1497,4 +1521,4 @@ if __name__ == "__main__":
     initialize()
     APP.wsgi_app = ProxyFix(APP.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
     APP.logger.setLevel("DEBUG")
-    APP.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))  # noqa: S104
+    serve()

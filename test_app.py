@@ -2867,6 +2867,7 @@ class TestHistoryAPI:
 
         resp = client.get(
             "/api/history",
+            buffered=True,
             query_string={
                 "from": (old - datetime.timedelta(days=1)).isoformat(),
                 "to": (old + datetime.timedelta(days=1)).isoformat(),
@@ -2890,6 +2891,7 @@ class TestHistoryAPI:
 
         resp = client.get(
             "/api/history",
+            buffered=True,
             query_string={
                 "from": (hour - datetime.timedelta(days=1)).isoformat(),
                 "to": (hour + datetime.timedelta(days=1)).isoformat(),
@@ -2946,7 +2948,7 @@ class TestHistoryAPI:
         old = datetime.datetime.now(tz=datetime.UTC) - datetime.timedelta(days=30)
         app_module.store.save_reading(old.isoformat(), 35.0, 37.0)
 
-        resp = client.get("/api/history")  # defaults to the last 7 days
+        resp = client.get("/api/history", buffered=True)  # defaults to the last 7 days
         assert resp.get_json()["readings"] == []
         app_module.store.close()
 
@@ -2960,7 +2962,7 @@ class TestHistoryAPI:
     def test_reports_when_sqlite_is_disabled(self, client):
         """Without SQLite there is no history to serve."""
         assert app_module.store.enabled is False
-        resp = client.get("/api/history")
+        resp = client.get("/api/history", buffered=True)
         assert resp.status_code == 503
 
 
