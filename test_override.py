@@ -1,0 +1,388 @@
+"""Overrides across restarts, and the cold override that has no end time.
+
+The database is a real SQLite file and the spa is a mock, as everywhere.
+"""
+
+import datetime
+import threading
+from types import SimpleNamespace
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import pytest
+
+import app as app_module
+import scheduling
+import storage
+import thermal
+
+HOUR = datetime.timedelta(hours=1)
+
+
+def now():
+    """Return the current time, as app.py reads it."""
+    return datetime.datetime.now(tz=datetime.UTC)
+
+
+def forget():
+    """Drop what a new process would not have."""
+    app_module.store.close()
+    app_module.store = storage.Store()
+    app_module.temperature_history.clear()
+    app_module.cache.clear()
+    app_module.hourly_prices.clear()
+    app_module.heating_schedule = set()
+    app_module.manual_override_endtime = datetime.datetime.fromtimestamp(
+        0, tz=datetime.UTC
+    )
+    app_module.manual_override_from_device = False
+    app_module.cold_mode = False
+    app_module._spa_api = None  # noqa: SLF001
+
+
+def restart():
+    """Start again on the same database."""
+    forget()
+    app_module.init_db()
+
+
+@pytest.fixture(name="spa", autouse=True)
+def spa_fixture(monkeypatch, tmp_path):
+    """Run on a database, with a spa that keeps the setpoint it is given."""
+    for key, value in {
+        "TEMP_HIGH": "37",
+        "TEMP_LOW": "10",
+        "TEMP_MIN": "34",
+        "TEMP_OVERRIDE": "0",
+        "SQLITE_PATH": str(tmp_path / "test.db"),
+        "TELEGRAM_BOT_TOKEN": "tok",
+        "TELEGRAM_CHAT_ID": "123",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    spa = SimpleNamespace(
+        current_temp=30.0, desired_temp=10.0, info={}, refresh=lambda: None
+    )
+    with (
+        patch("app.controlmyspa.ControlMySpa", return_value=spa),
+        patch("app.send_telegram"),
+    ):
+        restart()
+        yield spa
+        forget()
+
+
+def act(action):
+    """Press a button of the web page."""
+    response = app_module.APP.test_client().post(
+        "/api/override", json={"action": action}
+    )
+    return response.get_json()
+
+
+def command(text):
+    """Send a command to the bot and return what it answers."""
+    app_module.send_telegram.reset_mock()
+    app_module.APP.test_client().post(
+        "/telegram",
+        json={"message": {"chat": {"id": 123}, "text": text}},
+        headers={"X-Telegram-Bot-Api-Secret-Token": app_module.webhook_secret("tok")},
+    )
+    return " ".join(str(call) for call in app_module.send_telegram.call_args_list)
+
+
+def book_this_hour():
+    """Put the running hour on the schedule."""
+    hour = datetime.datetime.now(ZoneInfo("Europe/Helsinki")).replace(
+        minute=0, second=0, microsecond=0
+    )
+    app_module.heating_schedule = {hour.isoformat()}
+
+
+# --- Deadlines survive a restart ---
+
+
+@pytest.mark.parametrize(
+    ("action", "setpoint"), [("heat", 36.5), ("cold", 10.5), ("enable", 10.0)]
+)
+def test_a_requested_override_keeps_its_deadline(spa, action, setpoint):
+    """A deploy restarts the pod, which is no reason to end an override."""
+    act(action)
+    deadline = app_module.manual_override_endtime
+
+    restart()
+    book_this_hour()
+    app_module.control()
+
+    assert deadline > now()
+    assert app_module.manual_override_endtime == deadline
+    assert spa.desired_temp == setpoint  # control stayed away
+
+
+def test_a_detected_override_keeps_its_deadline_and_where_it_came_from(spa):
+    """It still ends when the spa is back on a setpoint."""
+    spa.desired_temp = 30.0
+    app_module.control()
+    deadline = app_module.manual_override_endtime
+
+    restart()
+
+    assert deadline > now()
+    assert app_module.manual_override_endtime == deadline
+    spa.desired_temp = 10.0
+    app_module.control()
+    assert app_module.manual_override_endtime < now()
+
+
+def test_a_disabled_override_stays_disabled():
+    """Ending an override is as durable as starting one."""
+    act("heat")
+    act("disable")
+
+    restart()
+
+    assert app_module.manual_override_endtime < now()
+
+
+def test_an_override_that_ran_out_during_a_restart_is_over(spa):
+    """Its setpoint must not be taken for a new turn of the dial."""
+    act("heat")
+    app_module.store.save_settings({"override_until": (now() - HOUR).isoformat()})
+    restart()
+    app_module.control()
+
+    assert spa.desired_temp == 10.0
+    assert app_module.manual_override_endtime < now()
+
+
+def test_overrides_work_without_a_database(monkeypatch):
+    """Local development has no /data."""
+    monkeypatch.setenv("SQLITE_PATH", "/nonexistent/test.db")
+    restart()
+
+    assert act("cold_unlimited")["override_active"]
+    assert not act("disable")["override_active"]
+
+
+# --- The cold override ---
+
+
+def planned_policy():
+    """Return the policy the planner is given."""
+    with patch("app.scheduling.plan", wraps=scheduling.plan) as plan:
+        app_module.calculate_schedule()
+    return plan.call_args.args[3]
+
+
+def test_the_cold_override_keeps_the_pool_between_10_and_15(spa):
+    """Control goes on, by price, with other limits."""
+    assert act("cold_unlimited")["override_active"]
+
+    assert spa.desired_temp == 10
+    assert (planned_policy().temp_high, planned_policy().temp_min) == (15, 10)
+    book_this_hour()
+    app_module.control()
+    assert spa.desired_temp == 15
+
+
+def test_the_cold_override_lasts_through_a_restart(spa):
+    """It has no end time, so nothing but a request ends it."""
+    act("cold_unlimited")
+
+    restart()
+    book_this_hour()
+    app_module.control()
+
+    assert spa.desired_temp == 15
+    assert act("invalid")["override_active"]
+
+
+def test_the_low_limit_does_not_depend_on_temp_low(spa, monkeypatch):
+    """TEMP_LOW is 27 by default, above the cold override's high limit."""
+    monkeypatch.setenv("TEMP_LOW", "27")
+    act("cold_unlimited")
+
+    assert spa.desired_temp == 10
+
+
+def test_hours_booked_for_a_warm_pool_are_dropped():
+    """A deferred decision keeps booked hours, and these were for 37 degrees."""
+    book_this_hour()
+    act("cold_unlimited")
+
+    assert app_module.heating_schedule == set()
+
+
+def test_ending_the_cold_override_is_durable(spa):
+    """The normal limits are back, and stay."""
+    act("cold_unlimited")
+    assert not act("disable")["override_active"]
+
+    restart()
+    book_this_hour()
+    app_module.control()
+
+    assert spa.desired_temp == 37
+
+
+@pytest.mark.parametrize("cold", [True, False])
+def test_a_setpoint_from_before_the_switch_is_not_a_turn_of_the_dial(spa, cold):
+    """When the write fails, the next cycle still reads the old setpoint."""
+    app_module.cold_mode = cold
+    spa.desired_temp = 37.0 if cold else 15.0
+    app_module.control()
+
+    assert spa.desired_temp == 10
+    assert app_module.manual_override_endtime < now()
+
+
+@pytest.mark.parametrize(("action", "setpoint"), [("heat", 36.5), ("cold", 10.5)])
+def test_a_timed_override_replaces_the_cold_one(spa, action, setpoint):
+    """With the normal limits, and normal control after it."""
+    act("cold_unlimited")
+    act(action)
+
+    assert spa.desired_temp == setpoint
+    restart()
+    assert not app_module.cold_mode
+
+
+def test_the_cold_override_replaces_a_timed_one(spa):
+    """Otherwise the pool would stay hot until the deadline."""
+    act("heat")
+    act("cold_unlimited")
+
+    assert spa.desired_temp == 10
+    restart()
+    assert app_module.manual_override_endtime < now()
+
+
+def test_the_dial_pauses_the_cold_override_without_ending_it(spa):
+    """Somebody at the pool is a reason to wait, not to warm it for days."""
+    act("cold_unlimited")
+    spa.desired_temp = 30.0
+    app_module.control()
+
+    assert spa.desired_temp == 30.0
+    assert app_module.manual_override_endtime > now()
+    assert app_module.cold_mode
+
+
+def test_the_bot_starts_shows_and_ends_the_cold_override(spa):
+    """The same as the web page."""
+    assert "until disabled" in command("/cold_unlimited")
+    assert spa.desired_temp == 10
+    assert "until disabled" in command("/status")
+    assert "/cold_unlimited" in command("/help")
+    assert "disabled via Telegram" in command("/override")
+    assert not app_module.cold_mode
+
+
+def test_the_web_page_shows_the_cold_override():
+    """With the button that ends it, and none that starts another."""
+    client = app_module.APP.test_client()
+    assert "toggleOverride('cold_unlimited')" in client.get("/").text
+    act("cold_unlimited")
+
+    page = client.get("/").text
+    assert "until disabled" in page
+    assert "toggleOverride('disable')" in page
+    assert "toggleOverride('cold_unlimited')" not in page
+
+
+def test_the_alert_rule_can_see_the_cold_override():
+    """SpaTooCold is silenced by this gauge."""
+    client = app_module.APP.test_client()
+    assert "spa_cold_mode 0.0" in client.get("/metrics").text
+    act("cold_unlimited")
+
+    assert "spa_cold_mode 1.0" in client.get("/metrics").text
+    assert "spa_manual_override_seconds_remaining 0.0" in client.get("/metrics").text
+
+
+# --- Requests and the control job run in different threads ---
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "key"),
+    [
+        (
+            lambda: app_module._set_override(now() + HOUR),  # noqa: SLF001
+            app_module._clear_override,  # noqa: SLF001
+            "override_until",
+        ),
+        (
+            lambda: app_module._set_cold_mode(on=True),  # noqa: SLF001
+            lambda: app_module._set_cold_mode(on=False),  # noqa: SLF001
+            "cold_mode",
+        ),
+    ],
+)
+def test_the_database_ends_up_with_the_state_in_memory(first, second, key):
+    """A slow write must not land after the one of a later change."""
+    save = app_module.store.save_settings
+    writing, go_on = threading.Event(), threading.Event()
+
+    def slow_once(settings):
+        if not writing.is_set():
+            writing.set()
+            go_on.wait(5)
+        save(settings)
+
+    with patch.object(app_module.store, "save_settings", side_effect=slow_once):
+        threads = [threading.Thread(target=first), threading.Thread(target=second)]
+        threads[0].start()
+        writing.wait(5)
+        threads[1].start()
+        threads[1].join(0.3)  # done here only if nothing holds it back
+        go_on.set()
+        for thread in threads:
+            thread.join(5)
+
+    in_memory = {
+        "override_until": app_module.manual_override_endtime.isoformat(),
+        "cold_mode": str(int(app_module.cold_mode)),
+    }
+    assert app_module.store.settings()[key] == in_memory[key]
+
+
+# --- What the cold override must not disturb ---
+
+
+def test_heating_towards_a_low_setpoint_is_not_cooling():
+    """A pool held at 15 degrees would measure as very well insulated."""
+    start = now()
+    history = [
+        {
+            "time": (start + i * HOUR).isoformat(),
+            "current_temp": temp,
+            "desired_temp": desired,
+            "outside_temp": 0.0,
+        }
+        for i, (temp, desired) in enumerate(
+            [
+                *((14.0 - i / 2, 10) for i in range(5)),
+                *((12.5, 15), (14.0, 15), (15.0, 15)),
+                *((14.5 - i / 2, 10) for i in range(4)),
+            ]
+        )
+    ]
+
+    periods = thermal.cooling_periods(history, 37)
+
+    assert len(periods) == 2
+    assert min(periods) > 0.03
+
+
+def test_settings_round_trip(tmp_path):
+    """The newest value of each key wins."""
+    store = storage.Store(str(tmp_path / "settings.db"))
+    store.save_settings({"a": "1", "b": "2"})
+    store.save_settings({"b": "3"})
+    store.close()
+
+    reopened = storage.Store(str(tmp_path / "settings.db"))
+    assert reopened.settings() == {"a": "1", "b": "3"}
+    reopened.close()
+    assert reopened.settings() == {}
+    reopened.save_settings({"a": "2"})

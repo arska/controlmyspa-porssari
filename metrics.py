@@ -43,6 +43,10 @@ OVERRIDE_REMAINING = prometheus_client.Gauge(
     "spa_manual_override_seconds_remaining",
     "Seconds until manual override expires, 0 when not overridden.",
 )
+COLD_MODE = prometheus_client.Gauge(
+    "spa_cold_mode",
+    "1 while the cold override without an end time is on.",
+)
 HEATING_SCHEDULED = prometheus_client.Gauge(
     "spa_heating_scheduled",
     "1 when the current hour is booked for heating.",

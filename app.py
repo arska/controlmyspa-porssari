@@ -99,11 +99,33 @@ manual_override_endtime = _EPOCH
 # True while the running override came from the spa's own controls, which is
 # what decides how it ends: see _override_pauses_control().
 manual_override_from_device = False  # pylint: disable=invalid-name
+# The cold override without an end time: control goes on, with these limits.
+cold_mode = False  # pylint: disable=invalid-name
+COLD_HIGH = 15
+COLD_LOW = 10
+# Requests and control() change overrides from different threads. Reentrant,
+# because the state machine holds it while it changes them.
+_override_lock = threading.RLock()
 
 SCHEDULE_START_DELAY = 60  # seconds; long enough for the first reading to land
 FORECAST_HOURS = 48  # how far the chart's predicted temperature runs
 DEFAULT_OUTSIDE_TEMP = 15.0  # used only until the first weather fetch lands
 DEFAULT_POOL_TEMP = 34.0  # used only until the first reading lands
+
+
+def _temp_high() -> int:
+    """Return the temperature control heats to."""
+    return COLD_HIGH if cold_mode else int(os.getenv("TEMP_HIGH", "0"))
+
+
+def _temp_low() -> int:
+    """Return the setpoint between heating hours."""
+    return COLD_LOW if cold_mode else int(os.getenv("TEMP_LOW", "0"))
+
+
+def _temp_min() -> float:
+    """Return the temperature control plans not to drop below."""
+    return COLD_LOW if cold_mode else float(os.getenv("TEMP_MIN", "34"))
 
 
 def _heating_rate() -> float:
@@ -171,10 +193,20 @@ def init_db() -> None:
     If the parent directory of SQLITE_PATH does not exist, persistence is
     silently disabled and the app runs in memory only.
     """
-    global store  # noqa: PLW0603
+    global store, cold_mode  # noqa: PLW0603
+    global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
     store = storage.Store(os.getenv("SQLITE_PATH", "/data/temperatures.db"))
     if not store.enabled:
         return
+
+    # Also an end time that has passed: without it, the setpoint the override
+    # left behind would be detected as a new one.
+    settings = store.settings()
+    manual_override_endtime = datetime.datetime.fromisoformat(
+        settings.get("override_until", _EPOCH.isoformat())
+    )
+    manual_override_from_device = settings.get("override_from_device") == "1"
+    cold_mode = settings.get("cold_mode") == "1"
 
     # Fill the deque to capacity with the newest readings. A shorter window
     # starves the estimators: 48h of production data holds 2 cooling periods
@@ -525,8 +557,8 @@ def calculate_schedule() -> None:
     estimate_cooling_rate()
     estimate_heating_rate()
     policy = scheduling.Policy(
-        temp_high=int(os.getenv("TEMP_HIGH", "0")),
-        temp_min=float(os.getenv("TEMP_MIN", "34")),
+        temp_high=_temp_high(),
+        temp_min=_temp_min(),
         max_hours=int(os.getenv("HEATING_HOURS", "4")),
         price_tolerance=float(os.getenv("PRICE_TOLERANCE", "0.10")),
         deadband=float(os.getenv("TEMP_DEADBAND", "1.0")),
@@ -577,15 +609,9 @@ def control(*, skip_override_detection: bool = False) -> None:
                 skip_override_detection=skip_override_detection,
             )
         elif current_hour.isoformat() in heating_schedule:
-            set_temp(
-                int(os.getenv("TEMP_HIGH", "0")),
-                skip_override_detection=skip_override_detection,
-            )
+            set_temp(_temp_high(), skip_override_detection=skip_override_detection)
         else:
-            set_temp(
-                int(os.getenv("TEMP_LOW", "0")),
-                skip_override_detection=skip_override_detection,
-            )
+            set_temp(_temp_low(), skip_override_detection=skip_override_detection)
 
 
 def _is_transient(error: BaseException | None) -> bool:
@@ -693,9 +719,11 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
                     pool["current_temp"],
                     pool["desired_temp"],
                 )
-                if not skip_override_detection and _override_pauses_control(
-                    pool["desired_temp"]
-                ):
+                with _override_lock:
+                    paused = not skip_override_detection and (
+                        _override_pauses_control(pool["desired_temp"])
+                    )
+                if paused:
                     return
 
                 if pool["desired_temp"] != float(temp):
@@ -718,11 +746,46 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
         )
 
 
-def _clear_override() -> None:
-    """Forget any override, so the next one is detected as a first one."""
+def _set_override(endtime: datetime.datetime, *, from_device: bool = False) -> None:
+    """Pause automatic control until `endtime`, also across a restart."""
     global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
-    manual_override_endtime = _EPOCH
-    manual_override_from_device = False
+    with _override_lock:
+        if (endtime, from_device) == (
+            manual_override_endtime,
+            manual_override_from_device,
+        ):
+            return  # control() clears an override that is not there every cycle
+        manual_override_endtime = endtime
+        manual_override_from_device = from_device
+        store.save_settings(
+            {
+                "override_until": endtime.isoformat(),
+                "override_from_device": str(int(from_device)),
+            }
+        )
+
+
+def _clear_override() -> None:
+    """Forget any timed override, so the next one is detected as a first one."""
+    _set_override(_EPOCH)
+
+
+def _set_cold_mode(*, on: bool) -> None:
+    """Switch between the cold and the normal limits, also across a restart."""
+    global cold_mode, heating_schedule  # noqa: PLW0603
+    with _override_lock:
+        if on == cold_mode:
+            return
+        cold_mode = on
+        store.save_settings({"cold_mode": str(int(on))})
+        # Booked for the other limits, and a deferred plan would keep them.
+        heating_schedule = set()
+        calculate_schedule()
+
+
+def _override_active() -> bool:
+    """Whether any override is on, with or without an end time."""
+    return cold_mode or manual_override_endtime > datetime.datetime.now(tz=datetime.UTC)
 
 
 def _override_pauses_control(desired_temp: float) -> bool:
@@ -741,10 +804,15 @@ def _override_pauses_control(desired_temp: float) -> bool:
     can be one this detection reads as automatic: /cold aims at TEMP_LOW + 0.5,
     and int() truncates that straight back to TEMP_LOW.
     """
-    global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
-
     now = datetime.datetime.now(tz=datetime.UTC)
-    automatic = (int(os.getenv("TEMP_HIGH", "0")), int(os.getenv("TEMP_LOW", "0")))
+    # The limits of both modes: after a switch whose write failed, the spa still
+    # reports a setpoint of the other one.
+    automatic = (
+        int(os.getenv("TEMP_HIGH", "0")),
+        int(os.getenv("TEMP_LOW", "0")),
+        COLD_HIGH,
+        COLD_LOW,
+    )
     set_by_hand = int(desired_temp) not in automatic
 
     if manual_override_endtime > now:
@@ -772,8 +840,7 @@ def _override_pauses_control(desired_temp: float) -> bool:
     if manual_override_endtime == _EPOCH:
         # somebody set a manual temperature through the pool controls
         # let's disable automatic control for 12h
-        manual_override_endtime = now + datetime.timedelta(hours=12)
-        manual_override_from_device = True
+        _set_override(now + datetime.timedelta(hours=12), from_device=True)
         APP.logger.info(
             "manual override detected, not changing the temperature until %s",
             manual_override_endtime,
@@ -796,14 +863,34 @@ def _override_pauses_control(desired_temp: float) -> bool:
     return False
 
 
+def _pause_control(hours: int) -> None:
+    """Pause automatic control for `hours`, replacing any other override."""
+    _set_override(
+        datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(hours=hours)
+    )
+    _set_cold_mode(on=False)
+
+
 def _start_override(temp: float, hours: int) -> None:
     """Take manual control at `temp` for `hours`, pausing automatic control."""
-    global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
-    manual_override_endtime = datetime.datetime.now(
-        tz=datetime.UTC
-    ) + datetime.timedelta(hours=hours)
-    manual_override_from_device = False
+    _pause_control(hours)
     set_temp(temp, skip_override_detection=True)
+
+
+def _start_cold_mode() -> None:
+    """Keep the pool cold until disabled, replacing any other override."""
+    _clear_override()
+    _set_cold_mode(on=True)
+    # skip override detection since API may still return stale desired_temp
+    control(skip_override_detection=True)
+
+
+def _end_override() -> None:
+    """End any override and resume automatic control with the normal limits."""
+    _clear_override()
+    _set_cold_mode(on=False)
+    # skip override detection since API may still return stale desired_temp
+    control(skip_override_detection=True)
 
 
 def require_auth(f):  # noqa: ANN001, ANN201
@@ -832,7 +919,7 @@ def status() -> str:
     # Estimate time to reach TEMP_HIGH based on average heating rate
     heat_estimate_minutes = None
     heat_estimate_time = None
-    temp_high = int(os.getenv("TEMP_HIGH", "0"))
+    temp_high = _temp_high()
     if pool and pool["current_temp"] < temp_high:
         degrees_remaining = temp_high - pool["current_temp"]
         heat_estimate_minutes = int(degrees_remaining / _heating_rate() * 60)
@@ -850,7 +937,7 @@ def status() -> str:
         >= now_local.replace(minute=0, second=0, microsecond=0)
     ]
 
-    temp_min = float(os.getenv("TEMP_MIN", "34"))
+    temp_min = _temp_min()
     predicted_deadline = None
     if pool:
         dh = predict_time_to_temp(temp_min, pool["current_temp"])
@@ -872,7 +959,10 @@ def status() -> str:
         heat_estimate_minutes=heat_estimate_minutes,
         heat_estimate_time=heat_estimate_time,
         temp_high=temp_high,
-        temp_low=int(os.getenv("TEMP_LOW", "0")),
+        temp_low=_temp_low(),
+        cold_mode=cold_mode,
+        cold_low=COLD_LOW,
+        cold_high=COLD_HIGH,
         outside_temp=latest_outside_temp,
         auth_required=bool(os.getenv("ADMIN_PASSWORD")),
         temp_min=temp_min,
@@ -886,14 +976,10 @@ def status() -> str:
 @require_auth
 def api_override() -> flask.Response:
     """Toggle manual override on/off via the web GUI."""
-    global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
     body = flask.request.get_json(silent=True) or {}
     action = body.get("action")
     if action == "enable":
-        manual_override_endtime = datetime.datetime.now(
-            tz=datetime.UTC
-        ) + datetime.timedelta(hours=12)
-        manual_override_from_device = False
+        _pause_control(12)
         APP.logger.info(
             "manual override enabled via web GUI until %s",
             manual_override_endtime,
@@ -902,14 +988,12 @@ def api_override() -> flask.Response:
         until = manual_override_endtime.astimezone(tz).strftime("%H:%M")
         send_telegram(f"\u23f8 Manual override enabled via web for 12h (until {until})")
     elif action == "disable":
-        _clear_override()
+        _end_override()
         APP.logger.info("manual override disabled via web GUI")
         send_telegram(
             "\u2705 Manual override disabled via web."
             " Resuming automatic temperature control."
         )
-        # skip override detection since API may still return stale desired_temp
-        control(skip_override_detection=True)
     elif action == "heat":
         override_temp = int(os.getenv("TEMP_HIGH", "0")) - 0.5
         _start_override(override_temp, 12)
@@ -924,10 +1008,15 @@ def api_override() -> flask.Response:
             f"\u2744\ufe0f Cold override enabled via web"
             f" (target {override_temp}\u00b0C for 24h)"
         )
+    elif action == "cold_unlimited":
+        _start_cold_mode()
+        send_telegram(
+            f"\u2744\ufe0f Cold override enabled via web"
+            f" ({COLD_LOW} to {COLD_HIGH}\u00b0C until disabled)"
+        )
     return flask.jsonify(
         {
-            "override_active": manual_override_endtime
-            > datetime.datetime.now(tz=datetime.UTC),
+            "override_active": _override_active(),
             "override_endtime": manual_override_endtime.isoformat(),
         }
     )
@@ -941,7 +1030,7 @@ def _predict_future_temps() -> list[dict]:
     """
     tz = ZoneInfo("Europe/Helsinki")
     now_hour = datetime.datetime.now(tz).replace(minute=0, second=0, microsecond=0)
-    temp_high = float(int(os.getenv("TEMP_HIGH", "0")))
+    temp_high = float(_temp_high())
     rate = _heating_rate()
     temp = (
         temperature_history[-1]["current_temp"]
@@ -970,8 +1059,8 @@ def _predict_future_temps() -> list[dict]:
 @APP.route("/api/temperatures")
 def api_temperatures() -> flask.Response:  # pylint: disable=too-many-locals
     """Return temperature history and future price schedule as JSON."""
-    temp_high = int(os.getenv("TEMP_HIGH", "0"))
-    temp_low = int(os.getenv("TEMP_LOW", "0"))
+    temp_high = _temp_high()
+    temp_low = _temp_low()
 
     # Future schedule from prices
     future = []
@@ -988,7 +1077,7 @@ def api_temperatures() -> flask.Response:  # pylint: disable=too-many-locals
             }
         )
 
-    temp_min = float(os.getenv("TEMP_MIN", "34"))
+    temp_min = _temp_min()
     current_temp = (
         temperature_history[-1]["current_temp"] if temperature_history else None
     )
@@ -1141,6 +1230,7 @@ def _refresh_gauges() -> None:
             metrics.OVERRIDE_REMAINING,
             lambda: max((manual_override_endtime - now).total_seconds(), 0),
         ),
+        ("cold_mode", metrics.COLD_MODE, lambda: int(cold_mode)),
         (
             "heating_scheduled",
             metrics.HEATING_SCHEDULED,
@@ -1202,6 +1292,8 @@ def telegram_webhook() -> flask.Response:
         _handle_telegram_heat(chat_id)
     elif text == "/cold":
         _handle_telegram_cold(chat_id)
+    elif text == "/cold_unlimited":
+        _handle_telegram_cold_unlimited(chat_id)
     elif text == "/schedule":
         _handle_telegram_schedule(chat_id)
     else:
@@ -1211,6 +1303,7 @@ def telegram_webhook() -> flask.Response:
             "/override - Toggle manual override\n"
             "/hot - Heat to TEMP_HIGH-0.5 for 12h\n"
             "/cold - Cool to TEMP_LOW for 24h\n"
+            f"/cold_unlimited - Keep at {COLD_LOW} to {COLD_HIGH} until disabled\n"
             "/schedule - Show heating schedule",
             chat_id=chat_id,
         )
@@ -1221,7 +1314,7 @@ def telegram_webhook() -> flask.Response:
 def _handle_telegram_status(chat_id: str) -> None:
     """Handle /status command."""
     pool = cache.get("pool")
-    temp_high = int(os.getenv("TEMP_HIGH", "0"))
+    temp_high = _temp_high()
     override_active = manual_override_endtime > datetime.datetime.now(tz=datetime.UTC)
 
     if pool:
@@ -1234,13 +1327,18 @@ def _handle_telegram_status(chat_id: str) -> None:
             remaining = temp_high - pool["current_temp"]
             minutes = int(remaining / _heating_rate() * 60)
             lines.append(f"\u23f1 Est. heating time: {format_duration(minutes)}")
+        if cold_mode:
+            lines.append(
+                f"\u2744\ufe0f Cold override: {COLD_LOW} to {COLD_HIGH}\u00b0C"
+                f" until disabled"
+            )
         if override_active:
             tz = ZoneInfo("Europe/Helsinki")
             lines.append(
                 f"\u26a0\ufe0f Manual override until"
                 f" {manual_override_endtime.astimezone(tz).strftime('%H:%M')}"
             )
-        temp_min = float(os.getenv("TEMP_MIN", "34"))
+        temp_min = _temp_min()
         dh = predict_time_to_temp(temp_min, pool["current_temp"])
         if dh > 0:
             deadline = datetime.datetime.now(
@@ -1256,20 +1354,14 @@ def _handle_telegram_status(chat_id: str) -> None:
 
 def _handle_telegram_override(chat_id: str) -> None:  # noqa: ARG001  # pylint: disable=unused-argument
     """Handle /override command -- toggle on/off."""
-    global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
-    if manual_override_endtime > datetime.datetime.now(tz=datetime.UTC):
-        _clear_override()
-        # skip override detection since API may still return stale desired_temp
-        control(skip_override_detection=True)
+    if _override_active():
+        _end_override()
         send_telegram(
             "\u2705 Manual override disabled via Telegram."
             " Resuming automatic temperature control."
         )
     else:
-        manual_override_endtime = datetime.datetime.now(
-            tz=datetime.UTC
-        ) + datetime.timedelta(hours=12)
-        manual_override_from_device = False
+        _pause_control(12)
         tz = ZoneInfo("Europe/Helsinki")
         until = manual_override_endtime.astimezone(tz).strftime("%H:%M")
         send_telegram(
@@ -1298,6 +1390,15 @@ def _handle_telegram_cold(chat_id: str) -> None:  # noqa: ARG001  # pylint: disa
     send_telegram(
         f"\u2744\ufe0f Cold override enabled via Telegram"
         f" (target {override_temp}\u00b0C for 24h, current: {current}\u00b0C)"
+    )
+
+
+def _handle_telegram_cold_unlimited(chat_id: str) -> None:  # noqa: ARG001  # pylint: disable=unused-argument
+    """Handle /cold_unlimited command -- keep the pool cold until disabled."""
+    _start_cold_mode()
+    send_telegram(
+        f"\u2744\ufe0f Cold override enabled via Telegram"
+        f" ({COLD_LOW} to {COLD_HIGH}\u00b0C until disabled with /override)"
     )
 
 

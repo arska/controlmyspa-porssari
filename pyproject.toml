@@ -90,7 +90,7 @@ datetime = "datetime"
 # The next reduction is moving the routes and the Telegram bot into their own
 # modules, which needs app.py's mutable globals untangled first -- so raise the
 # ceiling deliberately rather than shaving lines to fit it.
-max-module-lines = 1400
+max-module-lines = 1500
 
 [tool.pylint.messages_control]
 disable = ["pointless-string-statement", "global-statement"]

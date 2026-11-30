@@ -1,4 +1,4 @@
-"""Persistence: the SQLite tables holding temperature readings, prices and weather.
+"""Persistence: the SQLite tables for readings, prices, weather and settings.
 
 A Store owns its connection and its lock, so nothing outside this module
 touches SQLite. Persistence is optional — a Store with no path is disabled and
@@ -38,6 +38,7 @@ SCHEMA = (
         "time TEXT PRIMARY KEY, "
         "outside_temp REAL NOT NULL)"
     ),
+    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 
 
@@ -190,6 +191,24 @@ class Store:
                 temps.items(),
             )
             self._conn.commit()
+
+    def save_settings(self, settings: dict[str, str]) -> None:
+        """Record settings, replacing the ones already stored."""
+        if self._conn is None:
+            return
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                settings.items(),
+            )
+            self._conn.commit()
+
+    def settings(self) -> dict[str, str]:
+        """Return the stored settings."""
+        if self._conn is None:
+            return {}
+        with self._lock:
+            return dict(self._conn.execute("SELECT key, value FROM settings"))
 
     def weather_between(
         self, start: datetime.datetime, end: datetime.datetime
