@@ -50,6 +50,7 @@ def policy(**overrides):
         "temp_high": 37.0,
         "temp_min": 34.0,
         "max_hours": 6,
+        "price_tolerance": 0.1,
         "deadband": 1.0,
         "cooling_k": 0.004,
         "heating_rate": 1.6,
@@ -83,6 +84,20 @@ def reading(when, current, desired=10.0):
         "desired_temp": desired,
         "outside_temp": 15.0,
     }
+
+
+def hour_at(offset_from_midnight):
+    """Start of an hour, counted from midnight on the day of NOON."""
+    return MIDNIGHT + datetime.timedelta(hours=offset_from_midnight)
+
+
+def heated(start_hour, hours):
+    """Build readings every 15 minutes of a block heated from `start_hour`."""
+    start = hour_at(start_hour)
+    return [
+        reading(start + datetime.timedelta(minutes=15 * i), 30.5, desired=37.0)
+        for i in range(hours * 4)
+    ]
 
 
 def test_books_the_cheapest_hours_before_the_deadline():
@@ -150,14 +165,120 @@ def test_sizes_the_block_from_the_temperature_at_its_start():
 
 def test_respects_the_heating_budget():
     """Hours already heated in this 14:00-14:00 window count against the cap."""
-    prices = prices_from(NOON.replace(hour=0), 48)
-    history = [
-        reading(NOON.replace(hour=h), 34.0, desired=37.0) for h in range(2, 7)
-    ] + [reading(NOON, 33.0)]
+    prices = prices_from(MIDNIGHT, 24)
+    history = [*heated(2, 5), reading(NOON, 33.0)]
     result = scheduling.plan(prices, history, NOON, policy(max_hours=6))
 
-    assert result.budget_used == 5
+    assert result.budget_used == pytest.approx(5)
     assert len(result.hours) == 1
+
+
+def test_charges_only_the_quarters_actually_heated():
+    """An hour stopped after one control cycle costs a quarter, not an hour."""
+    history = [
+        reading(NOON.replace(hour=2, minute=7), 33.0, desired=37.0),
+        reading(NOON.replace(hour=2, minute=14), 33.0, desired=37.0),  # same slot
+        reading(NOON.replace(hour=5, minute=7), 33.0, desired=37.0),
+        reading(NOON.replace(hour=13) - datetime.timedelta(days=1), 33.0, 37.0),
+    ]
+    used = scheduling.heated_hours_in_window(history, NOON, 37.0)
+
+    assert used == pytest.approx(0.5)
+
+
+def test_a_running_hour_is_not_cancelled_by_its_own_charge():
+    """Seen on 2026-11-30 at 02:16: stopped after 15 minutes, charged in full.
+
+    Four hours are used and two remain, the running 02:00 and the cheaper
+    05:00. Charging 02:00 in full on its first reading left room for one only.
+    """
+    # The cheap past hours keep 10.5 out of reach of the price tolerance
+    night = [5.0] * 8 + [10.0] * 4 + [10.5, 30.0, 30.0, 10.3] + [30.0] * 18
+    prices = prices_from(hour_at(-10), len(night), shape=night)
+    now = MIDNIGHT.replace(hour=2, minute=16)
+    history = [
+        *heated(-2, 4),
+        reading(MIDNIGHT.replace(hour=2, minute=7), 30.5, desired=37.0),
+    ]
+    result = scheduling.plan(
+        prices, history, now, policy(max_hours=6), {hour(2), hour(5)}
+    )
+
+    assert result.hours == {hour(2), hour(5)}
+
+
+def evening_plan(shape, temp=28.0, known_hours=48, **overrides):
+    """Plan at 14:00, when the whole 14:00-14:00 window has been published.
+
+    `shape` is the window's 24 prices in cents, from 14:00.
+    """
+    start = MIDNIGHT.replace(hour=14)
+    prices = prices_from(start, known_hours, shape=[*shape, *[90.0] * 24])
+    return scheduling.plan(
+        prices, [reading(start, temp)], start, policy(max_hours=4, **overrides)
+    )
+
+
+def test_a_cold_pool_also_heats_in_similarly_priced_hours():
+    """Beyond the budget, hours within the tolerance of the 4th cheapest count."""
+    shape = [10.0] * 4 + [10.9] * 2 + [11.1] + [30.0] * 17
+    result = evening_plan(shape, known_hours=24, temp=27.0)
+
+    assert result.hours_needed > 6
+    assert result.hours == {hour(14 + i) for i in range(6)}  # 11.1 is too much
+    assert result.reason == scheduling.BUDGET_EXHAUSTED
+
+
+def test_a_price_cliff_ends_the_extra_hours():
+    """The budget is spent on the cheapest hours and the peak is left alone."""
+    result = evening_plan([19.0] * 4 + [25.6] + [47.0] * 19, known_hours=24)
+
+    assert result.hours == {hour(14 + i) for i in range(4)}
+    assert result.reason == scheduling.BUDGET_EXHAUSTED
+
+
+def test_extra_hours_stop_at_what_the_pool_needs():
+    """Flat cheap prices are no reason to heat longer than necessary."""
+    result = evening_plan([10.0] * 24, known_hours=24, temp=29.0)
+
+    assert 4 < result.hours_needed < 24
+    assert len(result.hours) == result.hours_needed
+    assert "similarly priced" in result.reason
+
+
+def test_the_tolerance_also_widens_a_negative_price():
+    """Ten percent of a price below zero must not lower the limit."""
+    result = evening_plan([-10.0] * 24, known_hours=24, temp=29.0)
+
+    assert len(result.hours) == result.hours_needed > 4
+
+
+def test_leftover_hours_are_not_cheap_just_because_the_night_is_over():
+    """The reference price is the whole window's, past hours included."""
+    night = [10.0] * 8 + [25.0] * 16  # from midnight
+    prices = prices_from(MIDNIGHT, 24, shape=night)
+    now = hour_at(9)
+    result = scheduling.plan(
+        prices, [*heated(0, 4), reading(now, 30.0)], now, policy(max_hours=4)
+    )
+
+    assert result.hours == set()
+    assert result.reason == scheduling.BUDGET_EXHAUSTED
+
+
+def test_an_incomplete_window_allows_no_extra_hours():
+    """Without tomorrow's prices nothing says what cheap means today."""
+    result = evening_plan([10.0] * 24, known_hours=10)
+
+    assert len(result.hours) == 4
+
+
+def test_no_budget_allows_no_extra_hours():
+    """A budget of zero has no reference price to be similar to."""
+    prices = prices_from(MIDNIGHT, 48)
+    result = scheduling.plan(prices, [reading(NOON, 30.0)], NOON, policy(max_hours=0))
+
+    assert result.hours == set()
 
 
 def test_books_nothing_before_the_first_reading():

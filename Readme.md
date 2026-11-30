@@ -41,7 +41,8 @@ Configure using environment variables. For local development, put them in a `.en
 |----------|---------|-------------|
 | `TEMP_OVERRIDE` | `0` | If non-zero, overrides all price logic with this temperature |
 | `TEMP_MIN` | `34` | Minimum pool temperature — system heats to prevent dropping below this |
-| `HEATING_HOURS` | `6` | Max heating hours per 14:00-14:00 budget window (safety cap) |
+| `HEATING_HOURS` | `4` | Base heating budget per 14:00-14:00 window, counted in quarter-hours actually heated. `0` disables price-based heating |
+| `PRICE_TOLERANCE` | `0.10` | A pool that needs more than `HEATING_HOURS` may also heat in hours up to this fraction above the window's `HEATING_HOURS`-th cheapest price |
 | `HEATING_RATE` | measured | Heating rate in °C/h. Measured from history by default (clamped to 0.8-3.0, falling back to 1.6); set this to pin it |
 | `TEMP_DEADBAND` | `1.0` | Don't book heating while the pool is within this many °C of `TEMP_HIGH`. The spa reports in 0.5°C steps, so without it every step down books an hour |
 | `PRICE_INTERVAL` | `60` | Price aggregation interval in minutes (`15` or `60`) |

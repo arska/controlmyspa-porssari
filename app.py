@@ -445,7 +445,8 @@ def calculate_schedule() -> None:
     policy = scheduling.Policy(
         temp_high=int(os.getenv("TEMP_HIGH", "0")),
         temp_min=float(os.getenv("TEMP_MIN", "34")),
-        max_hours=int(os.getenv("HEATING_HOURS", "6")),
+        max_hours=int(os.getenv("HEATING_HOURS", "4")),
+        price_tolerance=float(os.getenv("PRICE_TOLERANCE", "0.10")),
         deadband=float(os.getenv("TEMP_DEADBAND", "1.0")),
         cooling_k=cooling_k,
         heating_rate=_heating_rate(),
@@ -459,15 +460,15 @@ def calculate_schedule() -> None:
         heating_schedule,
     )
     heating_schedule = decision.hours
-    if decision.hours_needed > policy.max_hours - decision.budget_used:
+    if decision.reason == scheduling.BUDGET_EXHAUSTED:
         APP.logger.warning(
-            "budget exhausted: need %d hours, %d of %d used in this window",
+            "budget exhausted: need %d hours, %.2f of %d used in this window",
             decision.hours_needed,
             decision.budget_used,
             policy.max_hours,
         )
     APP.logger.info(
-        "schedule: %d hours (%s; need %d, budget %d/%d, deadline %.1fh,"
+        "schedule: %d hours (%s; need %d, budget %.2f/%d, deadline %.1fh,"
         " k=%.5f, rate=%.2f): %s",
         len(heating_schedule),
         decision.reason,
