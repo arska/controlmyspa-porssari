@@ -8,7 +8,6 @@ dependencies = [
     "apscheduler",
     "python-dotenv",
     "requests",
-    "Flask-Caching",
     "sentry-sdk[flask]>=3.0.1",  # start_span() with parent_span
     "tenacity",
     "prometheus-client>=0.26.0",

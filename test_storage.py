@@ -298,3 +298,10 @@ def test_a_disabled_store_has_no_weather():
     disabled.save_weather({NOW.isoformat(): 10.0})
 
     assert disabled.weather_between(NOW, NOW) == []
+
+
+def test_a_stored_time_without_an_offset_comes_back_with_one(store):
+    """The status page and the planner compare it with one that has."""
+    store.save_prices({"2026-08-20T12:00:00": 0.1})
+
+    assert store.prices_since(NOW) == {"2026-08-20T12:00:00+00:00": 0.1}

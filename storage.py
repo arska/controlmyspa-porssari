@@ -14,6 +14,10 @@ import logging
 import pathlib
 import sqlite3
 import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -156,52 +160,49 @@ class Store:
             self._conn.close()
             self._conn = None
 
-    def save_reading(self, time: str, current_temp: float, desired_temp: float) -> None:
-        """Append one temperature reading. Its outside temperature is weather's."""
+    def _write(self, statement: str, rows: Iterable[tuple]) -> None:
+        """Run a statement for each row, all or none.
+
+        A disk that cannot be written must not stop the control loop, so the
+        failure is logged and the caller goes on.
+        """
         if self._conn is None:
             return
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO temperature_readings "
-                "(time, current_temp, desired_temp) VALUES (?, ?, ?)",
-                (time, current_temp, desired_temp),
-            )
-            self._conn.commit()
+        try:
+            with self._lock, self._conn:
+                self._conn.executemany(statement, rows)
+        except sqlite3.Error:
+            logger.exception("failed to write to the database")
+
+    def save_reading(self, time: str, current_temp: float, desired_temp: float) -> None:
+        """Append one temperature reading. Its outside temperature is weather's."""
+        self._write(
+            "INSERT INTO temperature_readings "
+            "(time, current_temp, desired_temp) VALUES (?, ?, ?)",
+            [(time, current_temp, desired_temp)],
+        )
 
     def save_prices(self, prices: dict[str, float]) -> None:
         """Record prices, replacing any already stored for the same interval."""
-        if self._conn is None:
-            return
-        with self._lock:
-            for time_key, price in prices.items():
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO price_history (time, price) VALUES (?, ?)",
-                    (time_key, price),
-                )
-            self._conn.commit()
+        self._write(
+            "INSERT OR REPLACE INTO price_history (time, price) VALUES (?, ?)",
+            prices.items(),
+        )
 
     def save_weather(self, temps: dict[str, float]) -> None:
         """Record hourly outside temperatures, replacing hours already stored."""
-        if self._conn is None:
-            return
-        with self._lock:
-            self._conn.executemany(
-                "INSERT OR REPLACE INTO weather_readings (time, outside_temp) "
-                "VALUES (?, ?)",
-                temps.items(),
-            )
-            self._conn.commit()
+        self._write(
+            "INSERT OR REPLACE INTO weather_readings (time, outside_temp) "
+            "VALUES (?, ?)",
+            temps.items(),
+        )
 
     def save_settings(self, settings: dict[str, str]) -> None:
         """Record settings, replacing the ones already stored."""
-        if self._conn is None:
-            return
-        with self._lock:
-            self._conn.executemany(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                settings.items(),
-            )
-            self._conn.commit()
+        self._write(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            settings.items(),
+        )
 
     def settings(self) -> dict[str, str]:
         """Return the stored settings."""
@@ -296,8 +297,8 @@ class Store:
     def prices_since(self, cutoff: datetime.datetime) -> dict[str, float]:
         """Return prices for intervals at or after `cutoff`."""
         return {
-            time_key: price
-            for time_key, price, when in self._all_prices()
+            when.isoformat(): price
+            for _, price, when in self._all_prices()
             if when >= cutoff
         }
 

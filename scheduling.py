@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 BUDGET_WINDOW_START_HOUR = 14  # spot-hinta publishes tomorrow at ~14:00
 SLOT_MINUTES = 15  # control() runs every 15 minutes, so heating comes in these
 BUDGET_EXHAUSTED = "budget exhausted, pool may drop below TEMP_MIN"
+READING_DELAY = datetime.timedelta(minutes=1)  # a reading lands after its quarter
 SIZING_ROUNDS = 3  # sizing and picking settle in one or two; this is the guard
 
 
@@ -69,12 +70,14 @@ def heated_hours_in_window(
     """Hours already heated in the current budget window, by the quarter.
 
     Charging whole hours cancelled a running hour as soon as its first reading
-    used up the budget it was booked on.
+    used up the budget it was booked on. A reading is taken before the setpoint
+    is written, so it shows what was set until then: the one at the end of a
+    block belongs to the quarter that is over.
     """
     window_start = budget_window_start(now)
     slots: set[datetime.datetime] = set()
     for entry in history:
-        entry_time = datetime.datetime.fromisoformat(entry["time"])
+        entry_time = datetime.datetime.fromisoformat(entry["time"]) - READING_DELAY
         if entry_time >= window_start and entry["desired_temp"] >= temp_high:
             minute = entry_time.minute // SLOT_MINUTES * SLOT_MINUTES
             slots.add(entry_time.replace(minute=minute, second=0, microsecond=0))

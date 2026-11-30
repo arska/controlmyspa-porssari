@@ -45,7 +45,6 @@ Configure using environment variables. For local development, put them in a `.en
 | `PRICE_TOLERANCE` | `0.10` | A pool that needs more than `HEATING_HOURS` may also heat in hours up to this fraction above the window's `HEATING_HOURS`-th cheapest price |
 | `HEATING_RATE` | measured | Heating rate in °C/h. Measured from history by default (clamped to 0.8-3.0, falling back to 1.6); set this to pin it |
 | `TEMP_DEADBAND` | `1.0` | Don't book heating while the pool is within this many °C of `TEMP_HIGH`. The spa reports in 0.5°C steps, so without it every step down books an hour |
-| `PRICE_INTERVAL` | `60` | Price aggregation interval in minutes (`15` or `60`) |
 | `WEATHER_LAT` | `60.45` | Latitude for weather lookup (default: Turku) |
 | `WEATHER_LON` | `22.27` | Longitude for weather lookup (default: Turku) |
 | `SQLITE_PATH` | `/data/temperatures.db` | Path to SQLite DB for persistent temperature and price history. SQLite is disabled if the parent directory doesn't exist, so local dev works without creating `/data/` |

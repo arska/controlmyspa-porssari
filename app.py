@@ -26,7 +26,6 @@ import tenacity
 from apscheduler.schedulers.background import BackgroundScheduler
 from controlmyspa import SpaOfflineError
 from dotenv import load_dotenv
-from flask_caching import Cache
 from sentry_sdk.integrations.flask import FlaskIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -41,7 +40,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 APP = flask.Flask(__name__)
-cache = Cache(APP, config={"CACHE_TYPE": "SimpleCache"})
 scheduler = BackgroundScheduler()
 # Free, keyless weather API. Defaults below point at 20900 Turku, Finland.
 OPEN_METEO_API = "https://api.open-meteo.com/v1/forecast"
@@ -54,7 +52,12 @@ WEATHER_PAST_HOURS = 14 * 24
 # A weather fetch may fail on the network (RequestException) or while parsing
 # the JSON (KeyError for a missing field, ValueError for bad/no JSON). Kept as a
 # named tuple because ruff 0.15.21's formatter mangles inline `except (...)`.
-WEATHER_FETCH_ERRORS = (requests.exceptions.RequestException, KeyError, ValueError)
+WEATHER_FETCH_ERRORS = (
+    requests.exceptions.RequestException,
+    KeyError,
+    TypeError,
+    ValueError,
+)
 # Named tuple for the except clause — ruff 0.15.21 strips inline parentheses.
 PRICE_UPDATE_ERRORS = (requests.exceptions.RequestException, KeyError, ValueError)
 hourly_prices: dict[str, float] = {}
@@ -72,10 +75,11 @@ DEFAULT_COOLING_K = 0.006
 MIN_COOLING_K = 0.002  # Pool can't cool slower than this (physical limit)
 MAX_COOLING_K = 0.020  # Pool can't cool faster than this (lid off in winter)
 cooling_k: float = DEFAULT_COOLING_K  # pylint: disable=invalid-name
-# Holds a week at the current 8 readings/hour, matching PRICE_MEMORY_HOURS so
-# the chart's temperatures and price bars span the same time. SQLite is the
-# source of truth; this is refilled from it on startup.
-temperature_history: collections.deque[dict] = collections.deque(maxlen=1400)
+# Holds a week at 4 readings/hour, matching PRICE_MEMORY_HOURS so the chart's
+# temperatures and price bars span the same time. SQLite is the source of
+# truth; this is refilled from it on startup.
+temperature_history: collections.deque[dict] = collections.deque(maxlen=700)
+READING_MAX_AGE = datetime.timedelta(minutes=30)  # one late control cycle is fine
 
 # Latest outside air temperature in °C (or None), refreshed hourly by
 # update_weather(). Recorded alongside spa temps to later model
@@ -99,6 +103,9 @@ manual_override_endtime = _EPOCH
 # True while the running override came from the spa's own controls, which is
 # what decides how it ends: see _override_pauses_control().
 manual_override_from_device = False  # pylint: disable=invalid-name
+# The setpoint a requested override still has to get into the spa, None once
+# the spa has reported it. After that the dial is free again.
+manual_override_temp: float | None = None  # pylint: disable=invalid-name
 # The cold override without an end time: control goes on, with these limits.
 cold_mode = False  # pylint: disable=invalid-name
 COLD_HIGH = 15
@@ -106,6 +113,12 @@ COLD_LOW = 10
 # Requests and control() change overrides from different threads. Reentrant,
 # because the state machine holds it while it changes them.
 _override_lock = threading.RLock()
+# Telegram delivers an update again when the answer takes too long. A set of
+# numbers and not the highest one: after a quiet week they start anywhere.
+recent_updates: collections.deque[int] = collections.deque(maxlen=100)
+# Each history answer is built in the memory that control needs too.
+history_lock = threading.Lock()
+SPA_RETRY_SECONDS = 600
 
 SCHEDULE_START_DELAY = 60  # seconds; long enough for the first reading to land
 FORECAST_HOURS = 48  # how far the chart's predicted temperature runs
@@ -140,26 +153,37 @@ def _heating_rate() -> float:
     return float(override) if override else heating_rate
 
 
+def _call_telegram(method: str, payload: dict) -> bool:
+    """Call the Telegram Bot API and return whether it accepted.
+
+    Failures are logged without the exception: its text has the URL, and the
+    URL has the bot token.
+    """
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=10
+        )
+    except requests.exceptions.RequestException as error:
+        APP.logger.error("telegram %s failed: %s", method, type(error).__name__)  # noqa: TRY400
+        return False
+    if not response.ok:
+        APP.logger.error("telegram %s answered %s", method, response.status_code)
+    return response.ok
+
+
 def send_telegram(message: str, *, chat_id: str | None = None) -> None:
     """Send a message via Telegram Bot API.
 
     If chat_id is provided, sends to that specific chat.
     Otherwise sends to all chat IDs in TELEGRAM_CHAT_ID (comma-separated).
     """
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_ids_env = os.getenv("TELEGRAM_CHAT_ID")
-    if not token or not chat_ids_env:
+    if not os.getenv("TELEGRAM_BOT_TOKEN") or not chat_ids_env:
         return
     targets = [chat_id] if chat_id else [c.strip() for c in chat_ids_env.split(",")]
     for target in targets:
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": target, "text": message},
-                timeout=10,
-            )
-        except requests.exceptions.RequestException:
-            APP.logger.exception("failed to send telegram message to %s", target)
+        _call_telegram("sendMessage", {"chat_id": target, "text": message})
 
 
 def webhook_secret(token: str) -> str:
@@ -176,7 +200,18 @@ def get_allowed_chat_ids() -> set[str]:
     chat_ids_env = os.getenv("TELEGRAM_CHAT_ID", "")
     if not chat_ids_env:
         return set()
-    return {c.strip() for c in chat_ids_env.split(",")}
+    return {c.strip() for c in chat_ids_env.split(",") if c.strip()}
+
+
+def recent_reading() -> dict | None:
+    """Return the newest reading, unless it is too old to show as current."""
+    if not temperature_history:
+        return None
+    reading = temperature_history[-1]
+    age = datetime.datetime.now(tz=datetime.UTC) - datetime.datetime.fromisoformat(
+        reading["time"]
+    )
+    return reading if age < READING_MAX_AGE else None
 
 
 def format_duration(total_minutes: int) -> str:
@@ -193,7 +228,7 @@ def init_db() -> None:
     If the parent directory of SQLITE_PATH does not exist, persistence is
     silently disabled and the app runs in memory only.
     """
-    global store, cold_mode  # noqa: PLW0603
+    global store, cold_mode, manual_override_temp  # noqa: PLW0603
     global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
     store = storage.Store(os.getenv("SQLITE_PATH", "/data/temperatures.db"))
     if not store.enabled:
@@ -206,6 +241,8 @@ def init_db() -> None:
         settings.get("override_until", _EPOCH.isoformat())
     )
     manual_override_from_device = settings.get("override_from_device") == "1"
+    override_temp = settings.get("override_temp")
+    manual_override_temp = float(override_temp) if override_temp else None
     cold_mode = settings.get("cold_mode") == "1"
 
     # Fill the deque to capacity with the newest readings. A shorter window
@@ -261,6 +298,9 @@ def initialize() -> None:
         misfire_grace_time=None,
         coalesce=True,
         max_instances=1,
+        # Get a reading in straight away, so the first planning run has
+        # something to work with.
+        next_run_time=datetime.datetime.now(tz=datetime.UTC),
     )
     _add_interval_job(update_prices, 15)
     _add_interval_job(update_weather, 60)
@@ -275,15 +315,10 @@ def initialize() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if webhook_url and token:
         full_url = f"{webhook_url.rstrip('/')}/telegram"
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{token}/setWebhook",
-                json={"url": full_url, "secret_token": webhook_secret(token)},
-                timeout=10,
-            )
+        if _call_telegram(
+            "setWebhook", {"url": full_url, "secret_token": webhook_secret(token)}
+        ):
             APP.logger.info("registered telegram webhook: %s", full_url)
-        except requests.exceptions.RequestException:
-            APP.logger.exception("failed to register telegram webhook")
 
 
 def _without(value: object, secrets: tuple[str, ...]) -> object:
@@ -293,21 +328,30 @@ def _without(value: object, secrets: tuple[str, ...]) -> object:
             value = value.replace(secret, "[Filtered]")
         return value
     if isinstance(value, dict):
-        return {_without(k, secrets): _without(v, secrets) for k, v in value.items()}
+        return {
+            _without(k, secrets): "[Filtered]"
+            if str(k).lower() == "authorization"
+            else _without(v, secrets)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_without(v, secrets) for v in value]
     return value
 
 
 def _before_send(event: dict, _hint: dict) -> dict:
-    """Keep the bot token and the webhook secret out of Sentry.
+    """Keep credentials out of Sentry, wherever in an event they are.
 
-    Telegram wants the token in the URL of every call, which ends up in spans,
-    breadcrumbs, exception messages and local variables. The secret is in the
-    request headers.
+    Telegram wants the bot token in the URL of every call, which ends up in
+    spans, breadcrumbs, exception messages and local variables. The webhook
+    secret and bearer tokens are in headers, and requests keeps the Balboa
+    password in a local variable whose name says nothing.
     """
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    return _without(event, (token, webhook_secret(token))) if token else event
+    names = ("TELEGRAM_BOT_TOKEN", "CONTROLMYSPA_PASS", "ADMIN_PASSWORD")
+    secrets = [value for name in names if (value := os.getenv(name))]
+    if token := os.getenv("TELEGRAM_BOT_TOKEN"):
+        secrets.append(webhook_secret(token))
+    return _without(event, tuple(secrets))
 
 
 def _split_hourly_weather(
@@ -324,7 +368,7 @@ def _split_hourly_weather(
     past: dict[str, float] = {}
     forecast: dict[str, float] = {}
     for time_key, temp in zip(times, temps, strict=False):
-        if temp is None:
+        if not isinstance(temp, int | float):
             continue
         hour = datetime.datetime.fromisoformat(time_key).replace(tzinfo=datetime.UTC)
         if hour <= now:
@@ -407,7 +451,7 @@ def update_weather() -> None:
             )
             response.raise_for_status()
             data = response.json()
-            latest_outside_temp = data["current"]["temperature_2m"]
+            latest_outside_temp = float(data["current"]["temperature_2m"])
             hourly = data.get("hourly", {})
             past, weather_forecast = _split_hourly_weather(
                 hourly.get("time", []),
@@ -429,7 +473,7 @@ def update_prices() -> None:
     """Fetch electricity prices from spot-hinta.fi and aggregate to hourly.
 
     Calls /Today and /DayForward endpoints which return 15-min interval prices.
-    Averages to hourly (or PRICE_INTERVAL) and stores in hourly_prices dict.
+    Averages to hourly and stores in hourly_prices dict.
     On failure, previous prices are kept.
     """
     global hourly_prices  # noqa: PLW0603
@@ -438,12 +482,11 @@ def update_prices() -> None:
         APP.app_context(),
     ):
         try:
-            interval = int(os.getenv("PRICE_INTERVAL", "60"))
             all_entries = pricing.fetch_entries()
             if not all_entries:
                 APP.logger.warning("no price data received from spot-hinta.fi")
                 return
-            new_prices = pricing.aggregate(all_entries, interval)
+            new_prices = pricing.aggregate(all_entries)
             if new_prices:
                 hourly_prices = pricing.merge(
                     hourly_prices, new_prices, PRICE_MEMORY_HOURS
@@ -454,13 +497,6 @@ def update_prices() -> None:
                     len(hourly_prices),
                 )
                 store.save_prices(new_prices)
-                # Get a temperature reading in straight away, so the first
-                # planning run has something to work with.
-                scheduler.add_job(
-                    control,
-                    "date",
-                    run_date=datetime.datetime.now(tz=datetime.UTC),
-                )
         except PRICE_UPDATE_ERRORS:
             APP.logger.exception("failed to update prices")
 
@@ -663,10 +699,13 @@ def _spa_client(*, fresh: bool = False) -> controlmyspa.ControlMySpa:
 
 
 def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
-    """Update the pool temperature.
+    """Record a reading and set the pool temperature.
 
-    Also fetch the current pool temperatures and cache them for 15 minutes.
+    Gives way to a request that changes the override state in the meantime:
+    this one may have waited through minutes of retries, and the newer one
+    writes for itself.
     """
+    state = _override_state()
     try:
         for attempt in tenacity.Retrying(
             retry=tenacity.retry_if_exception_type(
@@ -678,7 +717,7 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
                 )
             ),
             wait=tenacity.wait_random_exponential(multiplier=1, max=60),
-            stop=tenacity.stop_after_delay(600),
+            stop=tenacity.stop_after_delay(SPA_RETRY_SECONDS),
             before_sleep=tenacity.before_sleep_log(APP.logger, logging.INFO),
         ):
             with attempt:
@@ -694,7 +733,6 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
                     "desired_temp": api.desired_temp,
                     "current_temp": api.current_temp,
                 }
-                cache.set("pool", pool, timeout=15 * 60)
                 temperature_history.append(
                     {
                         "time": datetime.datetime.now(tz=datetime.UTC).isoformat(),
@@ -719,18 +757,24 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
                     pool["current_temp"],
                     pool["desired_temp"],
                 )
+                # Held during the write too, so that a newer request waits for
+                # it and has the last word.
                 with _override_lock:
-                    paused = not skip_override_detection and (
-                        _override_pauses_control(pool["desired_temp"])
+                    if _override_state() != state:
+                        APP.logger.info("a newer request takes over")
+                        return
+                    target = _setpoint(
+                        pool["desired_temp"], temp, requested=skip_override_detection
                     )
-                if paused:
-                    return
-
-                if pool["desired_temp"] != float(temp):
-                    api.desired_temp = float(temp)
-                    APP.logger.info("set desired temp %s", temp)
-                else:
-                    APP.logger.info("not changing desired temp %s", temp)
+                    # What was just detected is not a newer request.
+                    state = _override_state()
+                    if target is None:
+                        return
+                    if pool["desired_temp"] != float(target):
+                        api.desired_temp = float(target)
+                        APP.logger.info("set desired temp %s", target)
+                    else:
+                        APP.logger.info("not changing desired temp %s", target)
     except tenacity.RetryError as exception:
         metrics.API_FAILURES.inc()
         # RetryError only says that retries ran out. The cause is on the last
@@ -746,21 +790,52 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
         )
 
 
-def _set_override(endtime: datetime.datetime, *, from_device: bool = False) -> None:
+def _override_state() -> tuple:
+    """Return everything a request can change."""
+    return (
+        manual_override_endtime,
+        manual_override_from_device,
+        manual_override_temp,
+        cold_mode,
+    )
+
+
+def _setpoint(current: float, automatic: float, *, requested: bool) -> float | None:
+    """Return what to set the spa to, or None to leave it alone.
+
+    An override asked for while Balboa was down still has its setpoint to
+    deliver, which is repeated until the spa reports it.
+    """
+    if requested or not _override_pauses_control(current):
+        return automatic
+    if manual_override_temp is None:
+        return None
+    if current == manual_override_temp:
+        _set_override(manual_override_endtime)
+        return None
+    return manual_override_temp
+
+
+def _set_override(
+    endtime: datetime.datetime,
+    *,
+    from_device: bool = False,
+    temp: float | None = None,
+) -> None:
     """Pause automatic control until `endtime`, also across a restart."""
     global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
+    global manual_override_temp  # noqa: PLW0603
     with _override_lock:
-        if (endtime, from_device) == (
-            manual_override_endtime,
-            manual_override_from_device,
-        ):
+        if (endtime, from_device, temp) == _override_state()[:3]:
             return  # control() clears an override that is not there every cycle
         manual_override_endtime = endtime
         manual_override_from_device = from_device
+        manual_override_temp = temp
         store.save_settings(
             {
                 "override_until": endtime.isoformat(),
                 "override_from_device": str(int(from_device)),
+                "override_temp": "" if temp is None else str(temp),
             }
         )
 
@@ -863,17 +938,18 @@ def _override_pauses_control(desired_temp: float) -> bool:
     return False
 
 
-def _pause_control(hours: int) -> None:
+def _pause_control(hours: int, temp: float | None = None) -> None:
     """Pause automatic control for `hours`, replacing any other override."""
     _set_override(
-        datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(hours=hours)
+        datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(hours=hours),
+        temp=temp,
     )
     _set_cold_mode(on=False)
 
 
 def _start_override(temp: float, hours: int) -> None:
     """Take manual control at `temp` for `hours`, pausing automatic control."""
-    _pause_control(hours)
+    _pause_control(hours, temp)
     set_temp(temp, skip_override_detection=True)
 
 
@@ -893,6 +969,68 @@ def _end_override() -> None:
     control(skip_override_detection=True)
 
 
+def _pause_command(via: str) -> None:
+    """Pause automatic control for 12 hours at whatever the spa is set to."""
+    _pause_control(12)
+    until = manual_override_endtime.astimezone(ZoneInfo("Europe/Helsinki"))
+    send_telegram(
+        f"\u23f8 Manual override enabled via {via} for 12h"
+        f" (until {until.strftime('%H:%M')})"
+    )
+
+
+def _resume_command(via: str) -> None:
+    """End any override."""
+    _end_override()
+    send_telegram(
+        f"\u2705 Manual override disabled via {via}."
+        " Resuming automatic temperature control."
+    )
+
+
+def _heat_command(via: str) -> None:
+    """Heat for 12 hours."""
+    temp = int(os.getenv("TEMP_HIGH", "0")) - 0.5
+    _start_override(temp, 12)
+    send_telegram(
+        f"\U0001f525 Heat override enabled via {via} (target {temp}\u00b0C for 12h)"
+    )
+
+
+def _cold_command(via: str) -> None:
+    """Keep the pool cold for 24 hours."""
+    temp = int(os.getenv("TEMP_LOW", "0")) + 0.5
+    _start_override(temp, 24)
+    send_telegram(
+        f"\u2744\ufe0f Cold override enabled via {via} (target {temp}\u00b0C for 24h)"
+    )
+
+
+def _cold_unlimited_command(via: str) -> None:
+    """Keep the pool cold until disabled."""
+    _start_cold_mode()
+    send_telegram(
+        f"\u2744\ufe0f Cold override enabled via {via}"
+        f" ({COLD_LOW} to {COLD_HIGH}\u00b0C until disabled)"
+    )
+
+
+WEB_ACTIONS = {
+    "enable": _pause_command,
+    "disable": _resume_command,
+    "heat": _heat_command,
+    "cold": _cold_command,
+    "cold_unlimited": _cold_unlimited_command,
+}
+
+TELEGRAM_COMMANDS = {
+    "/heat": _heat_command,
+    "/hot": _heat_command,
+    "/cold": _cold_command,
+    "/cold_unlimited": _cold_unlimited_command,
+}
+
+
 def require_auth(f):  # noqa: ANN001, ANN201
     """Require Authorization: Bearer <ADMIN_PASSWORD> on protected endpoints.
 
@@ -905,7 +1043,7 @@ def require_auth(f):  # noqa: ANN001, ANN201
         if not password:
             return f(*args, **kwargs)
         auth = flask.request.headers.get("Authorization", "")
-        if auth != f"Bearer {password}":
+        if not hmac.compare_digest(auth.encode(), f"Bearer {password}".encode()):
             return flask.jsonify({"error": "unauthorized"}), 401
         return f(*args, **kwargs)
 
@@ -915,7 +1053,7 @@ def require_auth(f):  # noqa: ANN001, ANN201
 @APP.route("/")
 def status() -> str:
     """WebGUI to show current heating schedule and (cached) pool temperatures."""
-    pool = cache.get("pool")
+    pool = recent_reading()
     # Estimate time to reach TEMP_HIGH based on average heating rate
     heat_estimate_minutes = None
     heat_estimate_time = None
@@ -941,7 +1079,7 @@ def status() -> str:
     predicted_deadline = None
     if pool:
         dh = predict_time_to_temp(temp_min, pool["current_temp"])
-        if dh > 0:
+        if 0 < dh < thermal.MAX_PREDICTION_HOURS:
             predicted_deadline = datetime.datetime.now(
                 ZoneInfo("Europe/Helsinki")
             ) + datetime.timedelta(hours=dh)
@@ -977,43 +1115,9 @@ def status() -> str:
 def api_override() -> flask.Response:
     """Toggle manual override on/off via the web GUI."""
     body = flask.request.get_json(silent=True) or {}
-    action = body.get("action")
-    if action == "enable":
-        _pause_control(12)
-        APP.logger.info(
-            "manual override enabled via web GUI until %s",
-            manual_override_endtime,
-        )
-        tz = ZoneInfo("Europe/Helsinki")
-        until = manual_override_endtime.astimezone(tz).strftime("%H:%M")
-        send_telegram(f"\u23f8 Manual override enabled via web for 12h (until {until})")
-    elif action == "disable":
-        _end_override()
-        APP.logger.info("manual override disabled via web GUI")
-        send_telegram(
-            "\u2705 Manual override disabled via web."
-            " Resuming automatic temperature control."
-        )
-    elif action == "heat":
-        override_temp = int(os.getenv("TEMP_HIGH", "0")) - 0.5
-        _start_override(override_temp, 12)
-        send_telegram(
-            f"\U0001f525 Heat override enabled via web"
-            f" (target {override_temp}\u00b0C for 12h)"
-        )
-    elif action == "cold":
-        override_temp = int(os.getenv("TEMP_LOW", "0")) + 0.5
-        _start_override(override_temp, 24)
-        send_telegram(
-            f"\u2744\ufe0f Cold override enabled via web"
-            f" (target {override_temp}\u00b0C for 24h)"
-        )
-    elif action == "cold_unlimited":
-        _start_cold_mode()
-        send_telegram(
-            f"\u2744\ufe0f Cold override enabled via web"
-            f" ({COLD_LOW} to {COLD_HIGH}\u00b0C until disabled)"
-        )
+    action = WEB_ACTIONS.get(str(body.get("action")))
+    if action:
+        action("web")
     return flask.jsonify(
         {
             "override_active": _override_active(),
@@ -1084,7 +1188,7 @@ def api_temperatures() -> flask.Response:  # pylint: disable=too-many-locals
     predicted_deadline = None
     if current_temp is not None:
         deadline_hours = predict_time_to_temp(temp_min, current_temp)
-        if deadline_hours > 0:
+        if 0 < deadline_hours < thermal.MAX_PREDICTION_HOURS:
             predicted_deadline = (
                 datetime.datetime.now(tz=datetime.UTC)
                 + datetime.timedelta(hours=deadline_hours)
@@ -1155,29 +1259,41 @@ def api_history() -> flask.Response:
         return flask.jsonify({"error": "sqlite disabled"}), 503
 
     now = datetime.datetime.now(tz=datetime.UTC)
+    args = flask.request.args
     try:
-        start = datetime.datetime.fromisoformat(
-            flask.request.args.get("from")
-            or (now - datetime.timedelta(days=7)).isoformat()
+        start = _parse_utc(args.get("from"), now - datetime.timedelta(days=7))
+        end = _parse_utc(args.get("to"), now)
+        limit = int(args.get("limit", MAX_HISTORY_ROWS))
+    except ValueError, OverflowError:
+        return flask.jsonify(
+            {"error": "from/to must be ISO timestamps, limit a number"}
+        ), 400
+    if not history_lock.acquire(blocking=False):  # pylint: disable=consider-using-with
+        return flask.jsonify({"error": "busy, try again"}), 503
+    try:
+        return flask.jsonify(
+            {
+                "from": start.isoformat(),
+                "to": end.isoformat(),
+                "readings": store.readings_between(
+                    start, end, max(1, min(limit, MAX_HISTORY_ROWS))
+                ),
+                "prices": store.prices_between(start, end),
+                "weather": store.weather_between(start, end),
+            }
         )
-        end = datetime.datetime.fromisoformat(
-            flask.request.args.get("to") or now.isoformat()
-        )
-        limit = min(
-            int(flask.request.args.get("limit", MAX_HISTORY_ROWS)), MAX_HISTORY_ROWS
-        )
-    except ValueError:
-        return flask.jsonify({"error": "from/to must be ISO timestamps"}), 400
+    finally:
+        history_lock.release()
 
-    return flask.jsonify(
-        {
-            "from": start.isoformat(),
-            "to": end.isoformat(),
-            "readings": store.readings_between(start, end, limit),
-            "prices": store.prices_between(start, end),
-            "weather": store.weather_between(start, end),
-        }
-    )
+
+def _parse_utc(text: str | None, default: datetime.datetime) -> datetime.datetime:
+    """Parse a timestamp, taken as UTC without an offset, into UTC."""
+    if not text:
+        return default
+    time = datetime.datetime.fromisoformat(text)
+    if time.tzinfo is None:
+        time = time.replace(tzinfo=datetime.UTC)
+    return time.astimezone(datetime.UTC)
 
 
 def _within_memory(key: str, now: datetime.datetime) -> bool:
@@ -1277,6 +1393,10 @@ def telegram_webhook() -> flask.Response:
         flask.abort(404)
 
     data = flask.request.get_json(silent=True) or {}
+    update_id = data.get("update_id")
+    if update_id is not None and update_id in recent_updates:
+        return flask.jsonify({"ok": True})
+    recent_updates.append(update_id)
     message = data.get("message", {})
     chat_id = str(message.get("chat", {}).get("id", ""))
     text = message.get("text", "").strip()
@@ -1286,16 +1406,12 @@ def telegram_webhook() -> flask.Response:
 
     if text == "/status":
         _handle_telegram_status(chat_id)
-    elif text == "/override":
-        _handle_telegram_override(chat_id)
-    elif text in ("/heat", "/hot"):
-        _handle_telegram_heat(chat_id)
-    elif text == "/cold":
-        _handle_telegram_cold(chat_id)
-    elif text == "/cold_unlimited":
-        _handle_telegram_cold_unlimited(chat_id)
     elif text == "/schedule":
         _handle_telegram_schedule(chat_id)
+    elif text == "/override":
+        (_resume_command if _override_active() else _pause_command)("Telegram")
+    elif text in TELEGRAM_COMMANDS:
+        TELEGRAM_COMMANDS[text]("Telegram")
     else:
         send_telegram(
             "Available commands:\n"
@@ -1313,7 +1429,7 @@ def telegram_webhook() -> flask.Response:
 
 def _handle_telegram_status(chat_id: str) -> None:
     """Handle /status command."""
-    pool = cache.get("pool")
+    pool = recent_reading()
     temp_high = _temp_high()
     override_active = manual_override_endtime > datetime.datetime.now(tz=datetime.UTC)
 
@@ -1340,7 +1456,7 @@ def _handle_telegram_status(chat_id: str) -> None:
             )
         temp_min = _temp_min()
         dh = predict_time_to_temp(temp_min, pool["current_temp"])
-        if dh > 0:
+        if 0 < dh < thermal.MAX_PREDICTION_HOURS:
             deadline = datetime.datetime.now(
                 ZoneInfo("Europe/Helsinki")
             ) + datetime.timedelta(hours=dh)
@@ -1350,56 +1466,6 @@ def _handle_telegram_status(chat_id: str) -> None:
         send_telegram("\n".join(lines), chat_id=chat_id)
     else:
         send_telegram("\u274c No pool data available", chat_id=chat_id)
-
-
-def _handle_telegram_override(chat_id: str) -> None:  # noqa: ARG001  # pylint: disable=unused-argument
-    """Handle /override command -- toggle on/off."""
-    if _override_active():
-        _end_override()
-        send_telegram(
-            "\u2705 Manual override disabled via Telegram."
-            " Resuming automatic temperature control."
-        )
-    else:
-        _pause_control(12)
-        tz = ZoneInfo("Europe/Helsinki")
-        until = manual_override_endtime.astimezone(tz).strftime("%H:%M")
-        send_telegram(
-            f"\u23f8 Manual override enabled via Telegram for 12h (until {until})"
-        )
-
-
-def _handle_telegram_heat(chat_id: str) -> None:  # noqa: ARG001  # pylint: disable=unused-argument
-    """Handle /heat and /hot commands -- start heating."""
-    override_temp = int(os.getenv("TEMP_HIGH", "0")) - 0.5
-    _start_override(override_temp, 12)
-    pool = cache.get("pool")
-    current = pool["current_temp"] if pool else "?"
-    send_telegram(
-        f"\U0001f525 Heat override enabled via Telegram"
-        f" (target {override_temp}\u00b0C, current: {current}\u00b0C)"
-    )
-
-
-def _handle_telegram_cold(chat_id: str) -> None:  # noqa: ARG001  # pylint: disable=unused-argument
-    """Handle /cold command -- set TEMP_LOW for 24h."""
-    override_temp = int(os.getenv("TEMP_LOW", "0")) + 0.5
-    _start_override(override_temp, 24)
-    pool = cache.get("pool")
-    current = pool["current_temp"] if pool else "?"
-    send_telegram(
-        f"\u2744\ufe0f Cold override enabled via Telegram"
-        f" (target {override_temp}\u00b0C for 24h, current: {current}\u00b0C)"
-    )
-
-
-def _handle_telegram_cold_unlimited(chat_id: str) -> None:  # noqa: ARG001  # pylint: disable=unused-argument
-    """Handle /cold_unlimited command -- keep the pool cold until disabled."""
-    _start_cold_mode()
-    send_telegram(
-        f"\u2744\ufe0f Cold override enabled via Telegram"
-        f" ({COLD_LOW} to {COLD_HIGH}\u00b0C until disabled with /override)"
-    )
 
 
 def _handle_telegram_schedule(chat_id: str) -> None:

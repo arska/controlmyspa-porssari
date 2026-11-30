@@ -98,8 +98,38 @@ def test_a_failed_message_does_not_leak_the_token(transport):
     """The exception message and the stack's local variables carry the URL."""
     send_through("http://127.0.0.1:9")
 
-    assert "/sendMessage" in transport.text("event")
+    assert "sendMessage" in transport.text("event")
     assert TOKEN not in str(transport.sent)
+
+
+def test_a_failed_call_does_not_log_the_token(bot, caplog):  # noqa: ARG001
+    """Pod logs have more readers than secrets do."""
+    post = requests.post
+
+    def refused(url, **kwargs):
+        return post(
+            url.replace("https://api.telegram.org", "http://127.0.0.1:9"), **kwargs
+        )
+
+    with patch("app.scheduler"), patch("app.requests.post", side_effect=refused):
+        app_module.initialize()
+
+    assert "sendMessage" in caplog.text
+    assert "setWebhook" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("answer", [401, 500])
+def test_a_refused_call_is_an_error(bot, caplog, answer):  # noqa: ARG001
+    """A wrong token must not be logged as a registered webhook."""
+    response = requests.Response()
+    response.status_code = answer
+    caplog.set_level(logging.INFO, logger="app")
+    with patch("app.scheduler"), patch("app.requests.post", return_value=response):
+        app_module.initialize()
+
+    assert f"setWebhook answered {answer}" in caplog.text
+    assert "registered" not in caplog.text
 
 
 def test_a_request_to_the_old_webhook_does_not_leak_the_token(transport):

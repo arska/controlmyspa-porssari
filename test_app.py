@@ -26,7 +26,8 @@ def _reset_state():
     )
     app_module.manual_override_from_device = False
     app_module.cold_mode = False
-    app_module.cache.clear()
+    app_module.recent_updates.clear()
+    app_module.manual_override_temp = None
     app_module.latest_outside_temp = None
     app_module.store = storage.Store()
     app_module.hourly_prices = {}
@@ -38,6 +39,18 @@ def _reset_state():
     # skip the construction the next test is about to assert on.
     app_module._spa_api = None  # noqa: SLF001
     yield
+
+
+def _remember_reading(current, desired):
+    """Record a reading taken just now."""
+    app_module.temperature_history.append(
+        {
+            "time": datetime.datetime.now(tz=datetime.UTC).isoformat(),
+            "current_temp": current,
+            "desired_temp": desired,
+            "outside_temp": None,
+        }
+    )
 
 
 @pytest.fixture
@@ -79,7 +92,7 @@ class TestStatusPage:
 
     def test_status_page_loads_with_cached_pool(self, client):
         """Status page renders when pool data is cached."""
-        app_module.cache.set("pool", {"current_temp": 35.0, "desired_temp": 37})
+        _remember_reading(35.0, 37)
         resp = client.get("/")
         assert resp.status_code == 200
         assert b"35" in resp.data
@@ -119,7 +132,7 @@ class TestStatusPage:
             minute=0, second=0, microsecond=0
         )
         app_module.heating_schedule = {current_hour.isoformat()}
-        app_module.cache.set("pool", {"current_temp": 35, "desired_temp": 37})
+        _remember_reading(35, 37)
         resp = client.get("/")
         assert resp.status_code == 200
 
@@ -309,7 +322,7 @@ class TestOverrideAPI:
             json={"action": "heat"},
             content_type="application/json",
         )
-        pool = app_module.cache.get("pool")
+        pool = app_module.recent_reading()
         # set_temp reads desired_temp from API before setting the new value
         assert pool["desired_temp"] == 37
         assert pool["current_temp"] == 35
@@ -446,7 +459,7 @@ class TestSetTemp:
 
         with app_module.APP.app_context():
             app_module.set_temp(37)
-            pool = app_module.cache.get("pool")
+            pool = app_module.recent_reading()
 
         assert pool["current_temp"] == 34.5
         assert pool["desired_temp"] == 37
@@ -910,7 +923,7 @@ class TestTelegramWebhook:
     @patch("app.send_telegram")
     def test_status_command(self, mock_tg, client):
         """Bot responds to /status with temperature info."""
-        app_module.cache.set("pool", {"current_temp": 35.0, "desired_temp": 37})
+        _remember_reading(35.0, 37)
         resp = client.post(
             "/telegram", json={"message": {"chat": {"id": 123}, "text": "/status"}}
         )
@@ -950,7 +963,7 @@ class TestTelegramWebhook:
     @patch("app.send_telegram")
     def test_status_command_with_override(self, mock_tg, client):
         """Bot shows override info in /status when override is active."""
-        app_module.cache.set("pool", {"current_temp": 35.0, "desired_temp": 37})
+        _remember_reading(35.0, 37)
         app_module.manual_override_endtime = datetime.datetime.now(
             tz=datetime.UTC
         ) + datetime.timedelta(hours=6)
@@ -1204,14 +1217,14 @@ class TestAdminAuth:
     @patch.dict("os.environ", {"ADMIN_PASSWORD": "secret123"})
     def test_status_page_sets_auth_required_true(self, client):
         """GET / passes auth_required=True when ADMIN_PASSWORD is set."""
-        app_module.cache.set("pool", {"current_temp": 35.0, "desired_temp": 37})
+        _remember_reading(35.0, 37)
         resp = client.get("/")
         assert resp.status_code == 200
         assert b"authRequired = true" in resp.data
 
     def test_status_page_sets_auth_required_false(self, client):
         """GET / passes auth_required=False when ADMIN_PASSWORD is not set."""
-        app_module.cache.set("pool", {"current_temp": 35.0, "desired_temp": 37})
+        _remember_reading(35.0, 37)
         resp = client.get("/")
         assert resp.status_code == 200
         assert b"authRequired = false" in resp.data
@@ -1250,6 +1263,20 @@ class TestInitialize:
         assert "calculate_schedule" in job_ids
         assert {"control", "update_prices", "update_weather"} <= job_ids
 
+    @patch("app.scheduler")
+    @patch("app.send_telegram")
+    def test_control_runs_at_startup_and_then_by_the_clock(
+        self, mock_tg, mock_scheduler
+    ):
+        """The first planning run needs a reading; each price fetch does not."""
+        app_module.initialize()
+        (job,) = [
+            c
+            for c in mock_scheduler.add_job.call_args_list
+            if c.args[0] is app_module.control
+        ]
+        assert job.kwargs["next_run_time"] <= datetime.datetime.now(tz=datetime.UTC)
+
     @patch("app.requests.get")
     @patch("app.calculate_schedule")
     def test_update_prices_does_not_drive_scheduling(self, mock_schedule, mock_get):
@@ -1273,6 +1300,9 @@ class TestInitialize:
 
         assert "2026-07-18T10:00:00+03:00" in app_module.hourly_prices
         mock_schedule.assert_not_called()
+        assert not [
+            j for j in app_module.scheduler.get_jobs() if j.func is app_module.control
+        ]
 
     @patch.dict(
         "os.environ",
