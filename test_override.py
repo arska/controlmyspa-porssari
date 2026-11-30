@@ -202,6 +202,72 @@ def test_overrides_work_without_a_database(monkeypatch):
     assert not act("disable")["override_active"]
 
 
+# --- So does the plan ---
+
+
+def plan_to_heat_now():
+    """Let the planner book the running hour, the only one with a price."""
+    book_this_hour()
+    (hour,) = app_module.heating_schedule
+    app_module.heating_schedule = set()
+    app_module.hourly_prices[hour] = 0.1
+    app_module.temperature_history.append(
+        {
+            "time": now().isoformat(),
+            "current_temp": 30.0,
+            "desired_temp": 10.0,
+            "outside_temp": 0.0,
+        }
+    )
+    app_module.calculate_schedule()
+    assert app_module.heating_schedule == {hour}
+
+
+def test_a_restart_does_not_stop_a_running_heating_hour(spa):
+    """Control runs at once, the first plan a minute later."""
+    plan_to_heat_now()
+    app_module.control()
+    assert spa.setpoint == 37
+
+    restart()
+    app_module.control()
+
+    assert spa.setpoint == 37
+
+
+def test_a_plan_that_was_dropped_stays_dropped(spa):
+    """Only the newest plan counts."""
+    plan_to_heat_now()
+    app_module.hourly_prices.clear()
+    app_module.calculate_schedule()
+
+    restart()
+    app_module.control()
+
+    assert spa.setpoint == 10
+
+
+def test_a_plan_for_a_warm_pool_does_not_come_back_in_the_cold_override(spa):
+    """Its hours were booked for 37 degrees."""
+    plan_to_heat_now()
+    app_module.hourly_prices.clear()
+    act("cold_unlimited")
+
+    restart()
+    app_module.control()
+
+    assert spa.setpoint == 10
+
+
+def test_an_unchanged_plan_is_not_written_again():
+    """It is made every 15 minutes."""
+    plan_to_heat_now()
+    with patch.object(app_module.store, "save_settings") as save:
+        app_module.calculate_schedule()
+
+    save.assert_not_called()
+
+
 # --- A setpoint the spa did not take ---
 
 
