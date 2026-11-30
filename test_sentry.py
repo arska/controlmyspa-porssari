@@ -105,8 +105,11 @@ def test_request_bodies_cookies_and_addresses_are_not_collected(transport):
 
 def test_a_job_is_its_own_trace_root(transport):
     """A control cycle started by a request is not a part of that request."""
-    with sentry_sdk.start_span(name="request"), app_module.job_span("Update Spa"):
-        pass
+    with sentry_sdk.start_span(name="request") as request:
+        with app_module.job_span("Update Spa") as job:
+            assert job.trace_id != request.trace_id
+        with sentry_sdk.start_span(name="after the job") as after:
+            assert after.trace_id == request.trace_id
     sentry_sdk.flush()
 
     spans = [
@@ -118,3 +121,14 @@ def test_a_job_is_its_own_trace_root(transport):
     assert len(spans) == 1
     assert spans[0]["is_segment"]
     assert spans[0]["attributes"]["sentry.op"]["value"] == "task"
+
+
+@pytest.mark.usefixtures("transport")
+def test_each_run_of_a_job_is_a_trace_of_its_own():
+    """The sampling decision belongs to the trace, so one would fit all runs."""
+    traces = set()
+    for _ in range(3):
+        with app_module.job_span("Update Spa") as job:
+            traces.add(job.trace_id)
+
+    assert len(traces) == 3

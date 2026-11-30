@@ -6,6 +6,7 @@ based whirlpools accordingly.
 """
 
 import collections
+import contextlib
 import datetime
 import functools
 import hashlib
@@ -37,7 +38,7 @@ import storage
 import thermal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 APP = flask.Flask(__name__)
 cache = Cache(APP, config={"CACHE_TYPE": "SimpleCache"})
@@ -331,11 +332,19 @@ def sentry_options() -> dict:
     }
 
 
-def job_span(name: str) -> sentry_sdk.traces.Span:
-    """Start a trace of its own for a job, even when a request started it."""
-    return sentry_sdk.start_span(
-        name=name, attributes={"sentry.op": "task"}, parent_span=None
-    )
+@contextlib.contextmanager
+def job_span(name: str) -> Iterator[sentry_sdk.traces.Span]:
+    """Trace a job on its own, even when a request started it.
+
+    parent_span=None alone keeps the trace ID and the sampling decision of
+    whatever ran before in this thread.
+    """
+    with sentry_sdk.isolation_scope():
+        sentry_sdk.new_trace()
+        with sentry_sdk.start_span(
+            name=name, attributes={"sentry.op": "task"}, parent_span=None
+        ) as span:
+            yield span
 
 
 def update_weather() -> None:
