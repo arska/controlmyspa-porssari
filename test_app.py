@@ -2707,6 +2707,18 @@ class TestSchedulingSimulation:
             )
         assert 5.5 <= sim.heating_hours <= 6
 
+    def test_cheap_hours_tomorrow_evening_do_not_use_up_tonight(self):
+        """Tomorrow's 22:00 and 23:00 reserve two of tonight's budget hours.
+
+        The similarly priced extra hours make up for them: without those, 4 of
+        the 6 hours were heated.
+        """
+        shape = [9.7, 11.0, 10.5, 10.5, 10.6, 10.3, 11.6, 16.4, 22.8]
+        shape += [25.0] * 13 + [10.1, 9.8]
+        sim = _simulate(26.0, start_hour=14, shape=shape, outside=4.0, cooling_k=0.007)
+        assert sim.heating_hours >= 5.5
+        assert sim.cost <= sim.heating_hours * 0.116
+
     def test_a_cold_pool_recovers_over_a_flat_cheap_night(self):
         """Similarly priced hours carry a cold pool past the base budget."""
         shape = [10.0] * 8 + [30.0] * 14 + [10.0] * 2
