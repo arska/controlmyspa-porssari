@@ -76,9 +76,13 @@ start-count limits must still hold. Update README, CLAUDE.md and
 - Two simulated recoveries do not model the control lag or sensor delay.
 - Below TEMP_MIN the planner still waits for the cheapest published hours, so
   `SpaTooCold` can still fire during an expensive recovery.
-- After 14:00 the planner sees tomorrow evening's prices, and cheap hours there
-  reserve part of the current window's budget. In one simulated night only 4 of
-  6 hours were heated with the extras off. Older than this change; follow-up PR.
+- The planner sees hours of the next budget window, and cheap ones there reserve
+  part of the current window's budget. Left as it is after simulating 344 cold
+  recoveries (September to November 2026) with each hour charged to its own
+  window: recoveries from 14:00 on were below 34°C for 0.3 to 1.8 hours less at 2
+  to 3% more cost, and those from 08:00 cost 15 to 30% more, because the pool
+  bought morning hours instead of waiting for the evening. The extra hours
+  already bring back any needed hour among the window's HEATING_HOURS cheapest.
 
 ## Left to the builder
 
