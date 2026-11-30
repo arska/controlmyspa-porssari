@@ -1,7 +1,7 @@
 """Nox sessions for linting, formatting, and testing."""
 
+import os
 import time
-import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -21,25 +21,26 @@ HTTP_OK = 200
 PROMETHEUS_IMAGE = "prom/prometheus:v3.14.0"
 
 
-def _project_deps() -> list[str]:
-    """Read project dependencies from pyproject.toml."""
-    data = tomllib.loads(Path("pyproject.toml").read_text())
-    return data["project"]["dependencies"]
+def _install_locked(session: nox.Session) -> None:
+    """Install what uv.lock names, like the image does, plus the dev group.
 
-
-def _dev_dep(name: str) -> str:
-    """Read a pinned dev dependency spec from pyproject.toml."""
-    data = tomllib.loads(Path("pyproject.toml").read_text())
-    for dep in data["dependency-groups"]["dev"]:
-        if dep.startswith(name):
-            return dep
-    return name
+    Anything newer runs on CI before anybody has seen it.
+    """
+    session.run_install(
+        "uv",
+        "sync",
+        "--frozen",
+        "--no-install-project",
+        f"--python={session.virtualenv.location}",
+        env={"UV_PROJECT_ENVIRONMENT": session.virtualenv.location},
+        external=True,
+    )
 
 
 @nox.session
 def ruff(session: nox.Session) -> None:
     """Run ruff linter and formatter checks."""
-    session.install(_dev_dep("ruff"))
+    _install_locked(session)
     session.run("ruff", "check", ".")
     session.run("ruff", "format", "--check", ".")
 
@@ -47,7 +48,7 @@ def ruff(session: nox.Session) -> None:
 @nox.session
 def pylint(session: nox.Session) -> None:
     """Run pylint on the application modules."""
-    session.install("pylint", *_project_deps())
+    _install_locked(session)
     session.run(
         "pylint", "app", "metrics", "pricing", "scheduling", "storage", "thermal"
     )
@@ -56,7 +57,7 @@ def pylint(session: nox.Session) -> None:
 @nox.session
 def tests(session: nox.Session) -> None:
     """Run the test suite."""
-    session.install("pytest", "pytest-cov", *_project_deps())
+    _install_locked(session)
     session.run(
         "pytest",
         "--cov=app",
@@ -77,7 +78,7 @@ def alerts(session: nox.Session) -> None:
     A rule that parses can still never fire, or fire after every restart.
     promtool replays synthetic series through the real rules and checks both.
     """
-    session.install("pyyaml")
+    _install_locked(session)
     workdir = Path(session.create_tmp()).resolve()
     session.run(
         "python",
@@ -132,10 +133,13 @@ def docker(session: nox.Session) -> None:
     built fine and died on import. So the container is actually run, and the
     status page -- the same path the readiness probe hits -- must answer.
     """
-    session.run("docker", "build", "-t", IMAGE, ".", external=True)
+    # CI has built the one it is about to push.
+    image = os.environ.get("SMOKE_IMAGE", IMAGE)
+    if image == IMAGE:
+        session.run("docker", "build", "-t", IMAGE, ".", external=True)
     # Cheap first: a missing module fails here with a readable traceback.
     session.run(
-        "docker", "run", "--rm", IMAGE, "python", "-c", "import app", external=True
+        "docker", "run", "--rm", image, "python", "-c", "import app", external=True
     )
 
     session.run(
@@ -158,7 +162,7 @@ def docker(session: nox.Session) -> None:
         "TEMP_LOW=10",
         "--env",
         "SQLITE_PATH=/nonexistent/temperatures.db",
-        IMAGE,
+        image,
         external=True,
     )
     try:

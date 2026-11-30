@@ -1,25 +1,31 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:recommended"
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
   ],
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
   "lockFileMaintenance": {
     "enabled": true,
     "automerge": true
   },
   "packageRules": [
     {
-      "description": "Auto-merge GitHub Actions updates",
-      "matchManagers": ["github-actions"],
-      "automerge": true,
-      "automergeType": "pr",
-      "matchUpdateTypes": ["major", "minor", "patch", "digest"]
-    },
-    {
-      "description": "Auto-merge all minor and patch updates",
-      "matchUpdateTypes": ["minor", "patch"],
+      "description": "Auto-merge all minor, patch and digest updates",
+      "matchUpdateTypes": ["minor", "patch", "digest"],
       "automerge": true,
       "automergeType": "pr"
+    },
+    {
+      "description": "Only the deploy job runs these, so no pull request tests them, and they run next to the deployment secrets",
+      "matchPackageNames": ["nhedger/setup-sops", "redhat-actions/openshift-tools-installer"],
+      "automerge": false
+    },
+    {
+      "description": "Our own library is released for this app",
+      "matchPackageNames": ["controlmyspa"],
+      "minimumReleaseAge": null
     }
   ]
 }
