@@ -290,6 +290,46 @@ def test_a_run_that_ends_an_expired_override_still_retries(spa):
     assert spa.setpoint == 10
 
 
+def test_a_request_that_starts_writing_late_gives_way_too(spa):
+    """It was overtaken between changing the state and its first attempt."""
+    real, waiting, go_on = app_module.set_temp, threading.Event(), threading.Event()
+
+    def late_once(*args, **kwargs):
+        if not waiting.is_set():
+            waiting.set()
+            go_on.wait(5)
+        real(*args, **kwargs)
+
+    with patch("app.set_temp", side_effect=late_once):
+        older = threading.Thread(target=act, args=("heat",))
+        older.start()
+        assert waiting.wait(5)
+        act("cold")
+        go_on.set()
+        older.join(5)
+
+    assert spa.setpoint == 10.5
+
+
+def test_a_dial_turned_before_a_retry_is_detected(spa):
+    """Only the setpoint that is being replaced is not a turn of the dial."""
+    spa.setpoint = 37.0
+
+    def turned_meanwhile(self, _value):
+        self.setpoint = 38.0
+        raise requests.exceptions.ConnectionError
+
+    with (
+        patch("app.SPA_RETRY_SECONDS", 600),
+        patch.object(Spa, "desired_temp", Spa.desired_temp.setter(turned_meanwhile)),
+    ):
+        app_module.control()
+
+    assert spa.setpoint == 38.0
+    assert app_module.manual_override_endtime > now()
+    assert app_module.manual_override_from_device
+
+
 def test_a_control_run_does_not_overwrite_a_newer_request(spa):
     """The request waits for a write that has begun, and then has the last word."""
     book_this_hour()

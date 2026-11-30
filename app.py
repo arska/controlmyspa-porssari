@@ -353,6 +353,8 @@ def _before_send(event: dict, _hint: dict) -> dict:
     secrets = [value for name in names if (value := os.getenv(name))]
     if token := os.getenv("TELEGRAM_BOT_TOKEN"):
         secrets.append(webhook_secret(token))
+    # Local variables are sent as their repr, which doubles a backslash.
+    secrets += [repr(secret)[1:-1] for secret in secrets]
     return _without(event, tuple(secrets))
 
 
@@ -634,7 +636,7 @@ def calculate_schedule() -> None:
     )
 
 
-def control(*, skip_override_detection: bool = False) -> None:
+def control(*, request: tuple | None = None) -> None:
     """Set the pool temperature based on the price-optimized heating schedule."""
     with job_span("Update Controlmyspa"):
         tz = ZoneInfo("Europe/Helsinki")
@@ -642,14 +644,11 @@ def control(*, skip_override_detection: bool = False) -> None:
             minute=0, second=0, microsecond=0
         )
         if int(os.getenv("TEMP_OVERRIDE", "0")):
-            set_temp(
-                int(os.getenv("TEMP_OVERRIDE", "0")),
-                skip_override_detection=skip_override_detection,
-            )
+            set_temp(int(os.getenv("TEMP_OVERRIDE", "0")), request=request)
         elif current_hour.isoformat() in heating_schedule:
-            set_temp(_temp_high(), skip_override_detection=skip_override_detection)
+            set_temp(_temp_high(), request=request)
         else:
-            set_temp(_temp_low(), skip_override_detection=skip_override_detection)
+            set_temp(_temp_low(), request=request)
 
 
 def _is_transient(error: BaseException | None) -> bool:
@@ -700,14 +699,18 @@ def _spa_client(*, fresh: bool = False) -> controlmyspa.ControlMySpa:
         return _spa_api
 
 
-def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
+def set_temp(temp: float, *, request: tuple | None = None) -> None:
     """Record a reading and set the pool temperature.
+
+    `request` is the override state that a request has just set. Its setpoint
+    is written whatever the spa reports, which may still be the old one.
 
     Gives way to a request that changes the override state in the meantime:
     this one may have waited through minutes of retries, and the newer one
     writes for itself.
     """
-    state = _override_state()
+    state = request or _override_state()
+    leftover = None  # the setpoint a failed attempt was replacing
     try:
         for attempt in tenacity.Retrying(
             retry=tenacity.retry_if_exception_type(
@@ -766,14 +769,17 @@ def set_temp(temp: float, *, skip_override_detection: bool = False) -> None:
                         APP.logger.info("a newer request takes over")
                         return
                     target = _setpoint(
-                        pool["desired_temp"], temp, requested=skip_override_detection
+                        pool["desired_temp"],
+                        temp,
+                        requested=request is not None
+                        or pool["desired_temp"] == leftover,
                     )
                     if target is None:
                         return
                     # A retry must not take the setpoint an ended override left
                     # behind for a new turn of the dial.
                     state, temp = _override_state(), target
-                    skip_override_detection = True
+                    leftover = pool["desired_temp"]
                     if pool["desired_temp"] != float(target):
                         api.desired_temp = float(target)
                         APP.logger.info("set desired temp %s", target)
@@ -953,24 +959,28 @@ def _pause_control(hours: int, temp: float | None = None) -> None:
 
 def _start_override(temp: float, hours: int) -> None:
     """Take manual control at `temp` for `hours`, pausing automatic control."""
-    _pause_control(hours, temp)
-    set_temp(temp, skip_override_detection=True)
+    with _override_lock:
+        _pause_control(hours, temp)
+        request = _override_state()
+    set_temp(temp, request=request)
 
 
 def _start_cold_mode() -> None:
     """Keep the pool cold until disabled, replacing any other override."""
-    _clear_override()
-    _set_cold_mode(on=True)
-    # skip override detection since API may still return stale desired_temp
-    control(skip_override_detection=True)
+    with _override_lock:
+        _clear_override()
+        _set_cold_mode(on=True)
+        request = _override_state()
+    control(request=request)
 
 
 def _end_override() -> None:
     """End any override and resume automatic control with the normal limits."""
-    _clear_override()
-    _set_cold_mode(on=False)
-    # skip override detection since API may still return stale desired_temp
-    control(skip_override_detection=True)
+    with _override_lock:
+        _clear_override()
+        _set_cold_mode(on=False)
+        request = _override_state()
+    control(request=request)
 
 
 def _pause_command(via: str) -> None:

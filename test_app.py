@@ -249,7 +249,9 @@ class TestOverrideAPI:
         )
         data = resp.get_json()
         assert data["override_active"] is False
-        mock_control.assert_called_once_with(skip_override_detection=True)
+        mock_control.assert_called_once_with(
+            request=app_module._override_state()  # noqa: SLF001
+        )
 
     def test_invalid_action(self, client):
         """Invalid action returns current state without changes."""
@@ -381,7 +383,7 @@ class TestControlLogic:
         app_module.heating_schedule = set()
         with app_module.APP.app_context():
             app_module.control()
-        mock_set_temp.assert_called_once_with(27, skip_override_detection=False)
+        mock_set_temp.assert_called_once_with(27, request=None)
 
     @patch("app.set_temp")
     def test_heating_hour_sets_high(self, mock_set_temp, monkeypatch):
@@ -396,7 +398,7 @@ class TestControlLogic:
         app_module.heating_schedule = {current_hour.isoformat()}
         with app_module.APP.app_context():
             app_module.control()
-        mock_set_temp.assert_called_once_with(37, skip_override_detection=False)
+        mock_set_temp.assert_called_once_with(37, request=None)
 
     @patch("app.set_temp")
     def test_non_heating_hour_sets_low(self, mock_set_temp, monkeypatch):
@@ -412,7 +414,7 @@ class TestControlLogic:
         app_module.heating_schedule = {other_hour.isoformat()}
         with app_module.APP.app_context():
             app_module.control()
-        mock_set_temp.assert_called_once_with(27, skip_override_detection=False)
+        mock_set_temp.assert_called_once_with(27, request=None)
 
     @patch("app.set_temp")
     def test_temp_override_env(self, mock_set_temp, monkeypatch):
@@ -423,7 +425,7 @@ class TestControlLogic:
         app_module.heating_schedule = set()
         with app_module.APP.app_context():
             app_module.control()
-        mock_set_temp.assert_called_once_with(40, skip_override_detection=False)
+        mock_set_temp.assert_called_once_with(40, request=None)
 
 
 # --- set_temp tests ---
@@ -1035,7 +1037,9 @@ class TestTelegramWebhook:
         assert app_module.manual_override_endtime == datetime.datetime.fromtimestamp(
             0, tz=datetime.UTC
         )
-        mock_control.assert_called_once_with(skip_override_detection=True)
+        mock_control.assert_called_once_with(
+            request=app_module._override_state()  # noqa: SLF001
+        )
 
     @patch.dict(
         "os.environ",
@@ -2556,7 +2560,7 @@ class SpaSimulator:
             .isoformat()
         )
 
-    def set_temp(self, temp, *, skip_override_detection=False):
+    def set_temp(self, temp, *, request=None):
         """Stand in for app.set_temp(): apply the setpoint, then step physics."""
         setpoint_high = temp >= self.temp_high
         if setpoint_high and not self._setpoint_high:

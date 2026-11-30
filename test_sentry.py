@@ -99,6 +99,21 @@ def test_configured_secrets_are_removed_wherever_they_are(transport, monkeypatch
     assert SECRET not in str(transport.events())
 
 
+def test_a_secret_that_is_written_differently_in_code_is_removed(
+    transport, monkeypatch
+):
+    """Local variables are sent as their repr, which doubles a backslash."""
+    monkeypatch.setenv("CONTROLMYSPA_PASS", "hunter\\two")
+    try:
+        json = {"email": "a", "value": os.environ["CONTROLMYSPA_PASS"]}
+        raise ValueError(len(json))  # noqa: TRY301
+    except ValueError:
+        sentry_sdk.capture_exception()
+
+    frames = transport.events()[0]["exception"]["values"][0]["stacktrace"]["frames"]
+    assert frames[-1]["vars"]["json"] == {"email": "'a'", "value": "'[Filtered]'"}
+
+
 def test_a_bearer_token_inside_a_variable_is_removed(transport):
     """The requests library keeps the headers of a Balboa call in a local variable."""
     try:
