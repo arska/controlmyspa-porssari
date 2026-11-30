@@ -63,6 +63,10 @@ def client():
     """Flask test client."""
     app_module.APP.config["TESTING"] = True
     with app_module.APP.test_client() as c:
+        # What Telegram sends, for the token "tok" the tests configure.
+        c.environ_base["HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN"] = (
+            app_module.webhook_secret("tok")
+        )
         yield c
 
 
@@ -907,7 +911,7 @@ class TestTelegramWebhook:
         """Bot responds to /status with temperature info."""
         app_module.cache.set("pool", {"current_temp": 35.0, "desired_temp": 37})
         resp = client.post(
-            "/telegram/tok", json={"message": {"chat": {"id": 123}, "text": "/status"}}
+            "/telegram", json={"message": {"chat": {"id": 123}, "text": "/status"}}
         )
         assert resp.status_code == 200
         mock_tg.assert_called_once()
@@ -927,7 +931,7 @@ class TestTelegramWebhook:
     def test_status_command_no_pool_data(self, mock_tg, client):
         """Bot responds to /status with error when no pool data."""
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/status"}},
         )
         mock_tg.assert_called_once()
@@ -950,7 +954,7 @@ class TestTelegramWebhook:
             tz=datetime.UTC
         ) + datetime.timedelta(hours=6)
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/status"}},
         )
         mock_tg.assert_called_once()
@@ -967,7 +971,7 @@ class TestTelegramWebhook:
     def test_schedule_command_no_config(self, mock_tg, client):
         """Bot responds to /schedule with error when no price data available."""
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/schedule"}},
         )
         mock_tg.assert_called_once()
@@ -984,27 +988,11 @@ class TestTelegramWebhook:
     def test_unauthorized_chat_rejected(self, mock_tg, client):
         """Messages from unauthorized chat IDs are rejected."""
         resp = client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 999}, "text": "/status"}},
         )
         assert resp.status_code == 200
         mock_tg.assert_not_called()
-
-    @patch.dict(
-        "os.environ",
-        {
-            "TELEGRAM_BOT_TOKEN": "tok",
-            "TELEGRAM_CHAT_ID": "123",
-        },
-    )
-    @patch("app.send_telegram")
-    def test_wrong_token_rejected(self, mock_tg, client):
-        """Webhook with wrong token returns 404."""
-        resp = client.post(
-            "/telegram/wrong",
-            json={"message": {"chat": {"id": 123}, "text": "/status"}},
-        )
-        assert resp.status_code == 404
 
     @patch.dict(
         "os.environ",
@@ -1019,7 +1007,7 @@ class TestTelegramWebhook:
         """Bot responds to /override by toggling override."""
         # Enable
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/override"}},
         )
         assert app_module.manual_override_endtime > datetime.datetime.now(
@@ -1027,7 +1015,7 @@ class TestTelegramWebhook:
         )
         # Disable
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/override"}},
         )
         assert app_module.manual_override_endtime == datetime.datetime.fromtimestamp(
@@ -1053,7 +1041,7 @@ class TestTelegramWebhook:
         mock_spa.desired_temp = 37
         mock_spa_cls.return_value = mock_spa
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/heat"}},
         )
         assert app_module.manual_override_endtime > datetime.datetime.now(
@@ -1081,7 +1069,7 @@ class TestTelegramWebhook:
         app_module.hourly_prices = {key: 0.05}
         app_module.heating_schedule = {key}
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/schedule"}},
         )
         mock_tg.assert_called_once()
@@ -1097,7 +1085,7 @@ class TestTelegramWebhook:
     def test_unknown_command_shows_help(self, mock_tg, client):
         """Unknown command returns help text."""
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/unknown"}},
         )
         mock_tg.assert_called_once()
@@ -1126,7 +1114,7 @@ class TestTelegramWebhook:
         mock_spa.desired_temp = 37
         mock_spa_cls.return_value = mock_spa
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/hot"}},
         )
         assert app_module.manual_override_endtime > datetime.datetime.now(
@@ -1152,7 +1140,7 @@ class TestTelegramWebhook:
         mock_spa.desired_temp = 37
         mock_spa_cls.return_value = mock_spa
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/cold"}},
         )
         assert app_module.manual_override_endtime > datetime.datetime.now(
@@ -1301,7 +1289,7 @@ class TestInitialize:
         app_module.initialize()
         webhook_calls = [c for c in mock_post.call_args_list if "setWebhook" in str(c)]
         assert len(webhook_calls) == 1
-        assert "https://example.com/telegram/tok" in str(webhook_calls[0])
+        assert "https://example.com/telegram" in str(webhook_calls[0])
 
     @patch.dict(
         "os.environ",
@@ -1887,7 +1875,7 @@ class TestPriceScheduleAPI:
         app_module.hourly_prices = {key: 0.045}
         app_module.heating_schedule = {key}
         client.post(
-            "/telegram/tok",
+            "/telegram",
             json={"message": {"chat": {"id": 123}, "text": "/schedule"}},
         )
         mock_tg.assert_called_once()

@@ -8,6 +8,8 @@ based whirlpools accordingly.
 import collections
 import datetime
 import functools
+import hashlib
+import hmac
 import http
 import logging
 import os
@@ -136,6 +138,15 @@ def send_telegram(message: str, *, chat_id: str | None = None) -> None:
             APP.logger.exception("failed to send telegram message to %s", target)
 
 
+def webhook_secret(token: str) -> str:
+    """Return what Telegram must send with each webhook call.
+
+    Derived from the bot token, so it survives a restart without another
+    setting, and cannot be turned back into it.
+    """
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def get_allowed_chat_ids() -> set[str]:
     """Return set of allowed Telegram chat IDs from env var."""
     chat_ids_env = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -229,16 +240,51 @@ def initialize() -> None:
     webhook_url = os.getenv("TELEGRAM_WEBHOOK_URL")
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if webhook_url and token:
-        full_url = f"{webhook_url.rstrip('/')}/telegram/{token}"
+        full_url = f"{webhook_url.rstrip('/')}/telegram"
         try:
             requests.post(
                 f"https://api.telegram.org/bot{token}/setWebhook",
-                json={"url": full_url},
+                json={"url": full_url, "secret_token": webhook_secret(token)},
                 timeout=10,
             )
             APP.logger.info("registered telegram webhook: %s", full_url)
         except requests.exceptions.RequestException:
             APP.logger.exception("failed to register telegram webhook")
+
+
+def _without(value: object, secrets: tuple[str, ...]) -> object:
+    """Return a copy of nested data with the secrets taken out of its strings."""
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, "[Filtered]")
+        return value
+    if isinstance(value, dict):
+        return {_without(k, secrets): _without(v, secrets) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_without(v, secrets) for v in value]
+    return value
+
+
+def _before_send(event: dict, _hint: dict) -> dict:
+    """Keep the bot token and the webhook secret out of Sentry.
+
+    Telegram wants the token in the URL of every call, which ends up in spans,
+    breadcrumbs, exception messages and local variables. The secret is in the
+    request headers.
+    """
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    return _without(event, (token, webhook_secret(token))) if token else event
+
+
+def sentry_options() -> dict:
+    """Return the Sentry settings."""
+    return {
+        "before_send": _before_send,
+        "before_send_transaction": _before_send,
+        "integrations": [FlaskIntegration()],
+        "enable_tracing": True,
+        "traces_sample_rate": 0.8,
+    }
 
 
 def _split_hourly_weather(
@@ -1094,10 +1140,14 @@ def metrics_endpoint() -> flask.Response:
     return flask.Response(payload, mimetype=content_type)
 
 
-@APP.route("/telegram/<token>", methods=["POST"])
-def telegram_webhook(token: str) -> flask.Response:
+@APP.route("/telegram", methods=["POST"])
+def telegram_webhook() -> flask.Response:
     """Handle incoming Telegram bot messages."""
-    if token != os.getenv("TELEGRAM_BOT_TOKEN"):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    secret = flask.request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not token or not hmac.compare_digest(
+        secret.encode(), webhook_secret(token).encode()
+    ):
         flask.abort(404)
 
     data = flask.request.get_json(silent=True) or {}
@@ -1239,9 +1289,7 @@ if __name__ == "__main__":
     load_dotenv()
     sentry_sdk.init(
         os.environ.get("SENTRY_URL"),
-        integrations=[FlaskIntegration()],
-        enable_tracing=True,
-        traces_sample_rate=0.8,
+        **sentry_options(),
     )
     initialize()
     APP.wsgi_app = ProxyFix(APP.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
