@@ -281,13 +281,13 @@ def test_the_bot_starts_shows_and_ends_the_cold_override(spa):
 def test_the_web_page_shows_the_cold_override():
     """With the button that ends it, and none that starts another."""
     client = app_module.APP.test_client()
-    assert "toggleOverride('cold_unlimited')" in client.get("/").text
+    assert 'data-action="cold_unlimited"' in client.get("/").text
     act("cold_unlimited")
 
     page = client.get("/").text
     assert "until disabled" in page
-    assert "toggleOverride('disable')" in page
-    assert "toggleOverride('cold_unlimited')" not in page
+    assert 'data-action="disable"' in page
+    assert 'data-action="cold_unlimited"' not in page
 
 
 def test_the_alert_rule_can_see_the_cold_override():
