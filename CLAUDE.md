@@ -84,7 +84,7 @@ uvx nox -s tests
 uvx nox -s pylint
 
 # Run a single test
-pytest test_app.py -v -k "test_name"
+pytest tests/test_app.py -v -k "test_name"
 
 # Run tests with coverage
 pytest --cov=app --cov-report=term
