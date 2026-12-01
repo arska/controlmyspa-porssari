@@ -6,7 +6,7 @@ import subprocess
 
 import yaml
 
-ROOT = pathlib.Path(__file__).parent
+ROOT = pathlib.Path(__file__).parent.parent
 TEXT = (ROOT / ".github/workflows/docker-image.yml").read_text()
 WORKFLOW = yaml.safe_load(TEXT)
 JOBS = WORKFLOW["jobs"]

@@ -11,17 +11,13 @@ This keeps the Dockerfile and the imports in step.
 import ast
 import pathlib
 
-ROOT = pathlib.Path(__file__).parent
+ROOT = pathlib.Path(__file__).parent.parent
 ENTRYPOINT = "app"
 
 
 def _local_modules() -> set[str]:
-    """Return module names in the repository root, excluding tests and tooling."""
-    return {
-        path.stem
-        for path in ROOT.glob("*.py")
-        if not path.stem.startswith("test_") and path.stem != "noxfile"
-    }
+    """Return module names in the repository root, excluding tooling."""
+    return {path.stem for path in ROOT.glob("*.py") if path.stem != "noxfile"}
 
 
 def _imports_of(module: str) -> set[str]:
