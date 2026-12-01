@@ -1547,6 +1547,10 @@ class RequestHandler(WSGIRequestHandler):
 
     timeout = 60
 
+    def version_string(self) -> str:
+        """Keep the exact Werkzeug and Python version out of the Server header."""
+        return "controlmyspa"
+
 
 def serve() -> None:
     """Serve requests until the process ends."""
