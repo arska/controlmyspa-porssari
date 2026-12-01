@@ -113,7 +113,7 @@ manual_override_temp: float | None = None  # pylint: disable=invalid-name
 cold_mode = False  # pylint: disable=invalid-name
 COLD_HIGH = 15
 COLD_LOW = 10
-# Requests and control() change overrides from different threads. Reentrant,
+# Requests and jobs change overrides and the plan from different threads. Reentrant,
 # because the state machine holds it while it changes them.
 _override_lock = threading.RLock()
 # Telegram delivers an update again when the answer takes too long. A set of
@@ -231,7 +231,7 @@ def init_db() -> None:
     If the parent directory of SQLITE_PATH does not exist, persistence is
     silently disabled and the app runs in memory only.
     """
-    global store, cold_mode, manual_override_temp  # noqa: PLW0603
+    global store, cold_mode, manual_override_temp, heating_schedule  # noqa: PLW0603
     global manual_override_endtime, manual_override_from_device  # noqa: PLW0603
     store = storage.Store(os.getenv("SQLITE_PATH", "/data/temperatures.db"))
     if not store.enabled:
@@ -247,6 +247,8 @@ def init_db() -> None:
     override_temp = settings.get("override_temp")
     manual_override_temp = float(override_temp) if override_temp else None
     cold_mode = settings.get("cold_mode") == "1"
+    # control() runs before the first plan, and would end a running hour.
+    heating_schedule = set(json.loads(settings.get("heating_schedule", "[]")))
 
     # Fill the deque to capacity with the newest readings. A shorter window
     # starves the estimators: 48h of production data holds 2 cooling periods
@@ -601,12 +603,20 @@ def predict_time_to_temp(target_temp: float, current_temp: float) -> float:
     return thermal.hours_until(target_temp, current_temp, cooling_k, _outside_temp_in)
 
 
+def _set_schedule(hours: set[str]) -> None:
+    """Book these hours, also across a restart."""
+    global heating_schedule  # noqa: PLW0603
+    with _override_lock:
+        if hours != heating_schedule:
+            heating_schedule = hours
+            store.save_settings({"heating_schedule": json.dumps(sorted(hours))})
+
+
 def calculate_schedule() -> None:
     """Decide which hours to heat and record the decision.
 
     Owns the state; scheduling.plan() owns the policy.
     """
-    global heating_schedule  # noqa: PLW0603
     estimate_cooling_rate()
     estimate_heating_rate()
     policy = scheduling.Policy(
@@ -626,7 +636,7 @@ def calculate_schedule() -> None:
         policy,
         heating_schedule,
     )
-    heating_schedule = decision.hours
+    _set_schedule(decision.hours)
     if decision.reason == scheduling.BUDGET_EXHAUSTED:
         APP.logger.warning(
             "budget exhausted: need %d hours, %.2f of %d used in this window",
@@ -870,14 +880,14 @@ def _clear_override() -> None:
 
 def _set_cold_mode(*, on: bool) -> None:
     """Switch between the cold and the normal limits, also across a restart."""
-    global cold_mode, heating_schedule  # noqa: PLW0603
+    global cold_mode  # noqa: PLW0603
     with _override_lock:
         if on == cold_mode:
             return
         cold_mode = on
         store.save_settings({"cold_mode": str(int(on))})
         # Booked for the other limits, and a deferred plan would keep them.
-        heating_schedule = set()
+        _set_schedule(set())
         calculate_schedule()
 
 
