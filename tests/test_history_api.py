@@ -132,3 +132,4 @@ def test_a_stalled_connection_is_dropped():
         app_module.serve()
 
     assert 0 < run.call_args.kwargs["request_handler"].timeout <= 60
+    assert run.call_args.kwargs["threaded"] is True
