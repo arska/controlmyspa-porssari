@@ -98,7 +98,7 @@ store = storage.Store()  # disabled until init_db() opens SQLITE_PATH
 # APScheduler jobs and the Flask request handlers reach set_temp(), so the
 # lock is not optional.
 _spa_api: controlmyspa.ControlMySpa | None = None  # pylint: disable=invalid-name
-_spa_api_lock = threading.Lock()
+_spa_api_lock = threading.RLock()
 
 _EPOCH = datetime.datetime.fromtimestamp(0, tz=datetime.UTC)
 # set to datetime.datetime.now(tz=datetime.UTC) to disable manual override on startup
@@ -748,7 +748,10 @@ def set_temp(temp: float, *, request: tuple | None = None) -> None:
             stop=tenacity.stop_after_delay(SPA_RETRY_SECONDS),
             before_sleep=tenacity.before_sleep_log(APP.logger, logging.INFO),
         ):
-            with attempt:
+            # One cached spa client serves every caller, so hold its lock across
+            # the whole read and write: a control job and a request (or, with a
+            # threaded server, two requests) must not drive it at once.
+            with attempt, _spa_api_lock:
                 api = _spa_client(fresh=attempt.retry_state.attempt_number > 1)
                 info = api.info
                 sentry_sdk.set_context(
@@ -1547,6 +1550,9 @@ def serve() -> None:
         host="0.0.0.0",  # noqa: S104
         port=int(os.environ.get("PORT", "8080")),
         request_handler=RequestHandler,
+        # Serve one request without blocking the next, so a slow client cannot
+        # hold up the Prometheus scrape. Shared state is guarded by its locks.
+        threaded=True,
     )
 
 

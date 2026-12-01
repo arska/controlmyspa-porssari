@@ -692,3 +692,32 @@ def test_settings_round_trip(tmp_path):
     reopened.close()
     assert reopened.settings() == {}
     reopened.save_settings({"a": "2"})
+
+
+# --- One cached spa client, one caller at a time ---
+
+
+def test_the_spa_lock_is_held_through_the_write():
+    """Two callers share one spa client, so the write runs under the lock."""
+    writing = threading.Event()
+    finish = threading.Event()
+    original = Spa.desired_temp.fset
+
+    def blocking_setter(self, value):
+        writing.set()
+        assert finish.wait(5)
+        original(self, value)
+
+    with patch.object(
+        Spa, "desired_temp", property(Spa.desired_temp.fget, blocking_setter)
+    ):
+        writer = threading.Thread(target=lambda: app_module.set_temp(37.0))
+        writer.start()
+        assert writing.wait(5)  # the writer is inside the spa write
+        held = not app_module._spa_api_lock.acquire(timeout=0.3)  # noqa: SLF001
+        if not held:
+            app_module._spa_api_lock.release()  # noqa: SLF001
+        finish.set()
+        writer.join(5)
+
+    assert held, "set_temp released the spa lock before the write"
