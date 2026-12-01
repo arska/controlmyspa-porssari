@@ -62,7 +62,7 @@ The system detects manual temperature changes made via the physical spa controls
 
 This is useful for pre-heating before guests: set the spa to 36.5°C (neither `TEMP_HIGH=37` nor `TEMP_LOW=27`) via the app, and automatic control pauses.
 
-Override can also be toggled via the web GUI or Telegram bot (`/override`, `/heat`, `/cold`, `/cold_unlimited`). Automatic control resumes when the timeout expires or the override is disabled. Overrides and their end times are kept in SQLite, so they survive a restart.
+A manual override can also be started via the web GUI or Telegram bot (`/heat`, `/cold`, `/cold_unlimited`) and ended with the GUI's Disable button or `/disable`. Automatic control resumes when the timeout expires or the override is disabled. Overrides and their end times are kept in SQLite, so they survive a restart.
 
 For days without use, `/cold_unlimited` keeps the pool between 10 and 15°C until it is disabled. It still heats in the cheapest hours, and starting another override ends it. The `SpaTooCold` alert is silent while it is on and for three days after.
 
@@ -75,7 +75,7 @@ If `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set, the bot responds to:
 | Command | Description |
 |---------|-------------|
 | `/status` | Current and desired temperature, heating estimate |
-| `/override` | Toggle manual override on/off |
+| `/disable` | End any manual override, resume automatic control |
 | `/heat` / `/hot` | Heat to TEMP_HIGH-0.5°C for 12h |
 | `/cold` | Cool to TEMP_LOW+0.5°C for 24h |
 | `/cold_unlimited` | Keep between 10 and 15°C until disabled |

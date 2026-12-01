@@ -1006,16 +1006,6 @@ def _end_override() -> None:
     control(request=request)
 
 
-def _pause_command(via: str) -> None:
-    """Pause automatic control for 12 hours at whatever the spa is set to."""
-    _pause_control(12)
-    until = manual_override_endtime.astimezone(ZoneInfo("Europe/Helsinki"))
-    send_telegram(
-        f"\u23f8 Manual override enabled via {via} for 12h"
-        f" (until {until.strftime('%H:%M')})"
-    )
-
-
 def _resume_command(via: str) -> None:
     """End any override."""
     _end_override()
@@ -1053,7 +1043,6 @@ def _cold_unlimited_command(via: str) -> None:
 
 
 WEB_ACTIONS = {
-    "enable": _pause_command,
     "disable": _resume_command,
     "heat": _heat_command,
     "cold": _cold_command,
@@ -1462,15 +1451,15 @@ def telegram_webhook() -> flask.Response:
         _handle_telegram_status(chat_id)
     elif text == "/schedule":
         _handle_telegram_schedule(chat_id)
-    elif text == "/override":
-        (_resume_command if _override_active() else _pause_command)("Telegram")
+    elif text == "/disable":
+        _resume_command("Telegram")
     elif text in TELEGRAM_COMMANDS:
         TELEGRAM_COMMANDS[text]("Telegram")
     else:
         send_telegram(
             "Available commands:\n"
             "/status - Current temperature and status\n"
-            "/override - Toggle manual override\n"
+            "/disable - Resume automatic control\n"
             "/hot - Heat to TEMP_HIGH-0.5 for 12h\n"
             "/cold - Cool to TEMP_LOW for 24h\n"
             f"/cold_unlimited - Keep at {COLD_LOW} to {COLD_HIGH} until disabled\n"

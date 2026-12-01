@@ -141,9 +141,7 @@ def book_this_hour():
 # --- Deadlines survive a restart ---
 
 
-@pytest.mark.parametrize(
-    ("action", "setpoint"), [("heat", 36.5), ("cold", 10.5), ("enable", 10.0)]
-)
+@pytest.mark.parametrize(("action", "setpoint"), [("heat", 36.5), ("cold", 10.5)])
 def test_a_requested_override_keeps_its_deadline(spa, action, setpoint):
     """A deploy restarts the pod, which is no reason to end an override."""
     act(action)
@@ -299,17 +297,6 @@ def test_a_dial_turned_during_an_override_is_respected(spa):
     assert spa.setpoint == 38.0
 
 
-def test_a_plain_pause_sets_nothing(spa):
-    """It has no temperature of its own, nor that of an earlier override."""
-    spa.down = True
-    act("heat")
-    spa.down = False
-    act("enable")
-    app_module.control()
-
-    assert spa.setpoint == 10.0
-
-
 @pytest.mark.parametrize(("then", "setpoint"), [("disable", 10.0), ("cold", 10.5)])
 def test_a_request_stuck_in_retries_gives_way_to_a_newer_one(spa, then, setpoint):
     """The retries of "heat" must not write after the owner changed their mind."""
@@ -428,19 +415,20 @@ def test_a_control_run_does_not_overwrite_a_newer_request(spa):
 
 def test_a_repeated_update_runs_once():
     """Telegram sends it again when the answer takes too long."""
-    act("heat")
-    command("/override", update_id=7)
-    command("/override", update_id=7)
+    with patch.object(app_module, "_resume_command") as resume:
+        command("/disable", update_id=7)
+        command("/disable", update_id=7)
 
-    assert app_module.manual_override_endtime < now()
+    assert resume.call_count == 1
 
 
 def test_different_updates_all_run():
     """Their numbers may go down: Telegram picks a new one after a quiet week."""
-    command("/override", update_id=7)
-    command("/override", update_id=3)
+    with patch.object(app_module, "_resume_command") as resume:
+        command("/disable", update_id=7)
+        command("/disable", update_id=3)
 
-    assert app_module.manual_override_endtime < now()
+    assert resume.call_count == 2
 
 
 # --- Control does not depend on the database ---
@@ -586,7 +574,7 @@ def test_the_bot_starts_shows_and_ends_the_cold_override(spa):
     assert spa.desired_temp == 10
     assert "until disabled" in command("/status")
     assert "/cold_unlimited" in command("/help")
-    assert "disabled via Telegram" in command("/override")
+    assert "disabled via Telegram" in command("/disable")
     assert not app_module.cold_mode
 
 

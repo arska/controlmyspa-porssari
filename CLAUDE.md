@@ -34,9 +34,9 @@ Background jobs via APScheduler:
 
 - `GET /` — Web GUI with temp graph, pool status, override toggle, schedule grid
 - `GET /api/temperatures` — JSON: temperature history (incl. `outside_temp` per entry), `outside_history` from the weather table over the same window (the chart's outside line; empty without SQLite), latest `outside_temp`, the measured `cooling_k` and `heating_rate`, + future price schedule with `heating` flag
-- `POST /api/override` — JSON body `{"action": "enable"|"disable"|"heat"|"cold"|"cold_unlimited"}`
+- `POST /api/override` — JSON body `{"action": "disable"|"heat"|"cold"|"cold_unlimited"}`
 - `GET /api/history?from=&to=&limit=` — JSON: readings, prices and hourly weather read straight from SQLite (not the memory window), for retroactive evaluation. 503 when SQLite is disabled
-- `POST /telegram` — Telegram bot webhook (commands: /status, /override, /heat, /cold, /cold_unlimited, /schedule). Telegram proves itself with the `X-Telegram-Bot-Api-Secret-Token` header, a hash of the bot token. The token itself belongs in no URL of ours, and `_before_send()` takes both out of what goes to Sentry, because Telegram's own API has the token in every URL
+- `POST /telegram` — Telegram bot webhook (commands: /status, /disable, /heat, /cold, /cold_unlimited, /schedule). Telegram proves itself with the `X-Telegram-Bot-Api-Secret-Token` header, a hash of the bot token. The token itself belongs in no URL of ours, and `_before_send()` takes both out of what goes to Sentry, because Telegram's own API has the token in every URL
 
 ## Environment Variables
 
