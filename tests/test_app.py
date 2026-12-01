@@ -221,19 +221,6 @@ class TestTemperatureAPI:
 class TestOverrideAPI:
     """Tests for /api/override endpoint."""
 
-    def test_enable_override(self, client):
-        """Enabling override sets future endtime."""
-        resp = client.post(
-            "/api/override",
-            json={"action": "enable"},
-            content_type="application/json",
-        )
-        data = resp.get_json()
-        assert data["override_active"] is True
-        assert app_module.manual_override_endtime > datetime.datetime.now(
-            tz=datetime.UTC
-        )
-
     @patch("app.control")
     def test_disable_override(self, mock_control, client):
         """Disabling override resets endtime and calls control with skip flag."""
@@ -1019,20 +1006,14 @@ class TestTelegramWebhook:
     )
     @patch("app.send_telegram")
     @patch("app.control")
-    def test_override_command_toggles(self, mock_control, mock_tg, client):
-        """Bot responds to /override by toggling override."""
-        # Enable
-        client.post(
-            "/telegram",
-            json={"message": {"chat": {"id": 123}, "text": "/override"}},
-        )
-        assert app_module.manual_override_endtime > datetime.datetime.now(
+    def test_disable_command_resumes(self, mock_control, mock_tg, client):
+        """Bot responds to /disable by ending any override."""
+        app_module.manual_override_endtime = datetime.datetime.now(
             tz=datetime.UTC
-        )
-        # Disable
+        ) + datetime.timedelta(hours=12)
         client.post(
             "/telegram",
-            json={"message": {"chat": {"id": 123}, "text": "/override"}},
+            json={"message": {"chat": {"id": 123}, "text": "/disable"}},
         )
         assert app_module.manual_override_endtime == datetime.datetime.fromtimestamp(
             0, tz=datetime.UTC
@@ -1109,7 +1090,7 @@ class TestTelegramWebhook:
         mock_tg.assert_called_once()
         reply = mock_tg.call_args[0][0]
         assert "/status" in reply
-        assert "/override" in reply
+        assert "/disable" in reply
         assert "/hot" in reply
         assert "/cold" in reply
         assert "/schedule" in reply
@@ -1179,44 +1160,46 @@ class TestAdminAuth:
         """POST /api/override returns 401 without auth when ADMIN_PASSWORD is set."""
         resp = client.post(
             "/api/override",
-            json={"action": "enable"},
+            json={"action": "disable"},
             content_type="application/json",
         )
         assert resp.status_code == 401
         assert resp.get_json()["error"] == "unauthorized"
 
+    @patch("app.control", new=MagicMock())
     @patch.dict("os.environ", {"ADMIN_PASSWORD": "secret123"})
     def test_override_accepts_correct_auth(self, client):
         """POST /api/override works with correct Bearer token."""
         resp = client.post(
             "/api/override",
-            json={"action": "enable"},
+            json={"action": "disable"},
             content_type="application/json",
             headers={"Authorization": "Bearer secret123"},
         )
         assert resp.status_code == 200
-        assert resp.get_json()["override_active"] is True
+        assert resp.get_json()["override_active"] is False
 
     @patch.dict("os.environ", {"ADMIN_PASSWORD": "secret123"})
     def test_override_rejects_wrong_auth(self, client):
         """POST /api/override returns 401 with wrong Bearer token."""
         resp = client.post(
             "/api/override",
-            json={"action": "enable"},
+            json={"action": "disable"},
             content_type="application/json",
             headers={"Authorization": "Bearer wrongpassword"},
         )
         assert resp.status_code == 401
 
+    @patch("app.control", new=MagicMock())
     def test_override_works_without_admin_password(self, client):
         """POST /api/override works normally when ADMIN_PASSWORD is not set."""
         resp = client.post(
             "/api/override",
-            json={"action": "enable"},
+            json={"action": "disable"},
             content_type="application/json",
         )
         assert resp.status_code == 200
-        assert resp.get_json()["override_active"] is True
+        assert resp.get_json()["override_active"] is False
 
     @patch.dict("os.environ", {"ADMIN_PASSWORD": "secret123"})
     def test_status_page_sets_auth_required_true(self, client):

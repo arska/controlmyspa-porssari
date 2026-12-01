@@ -86,7 +86,6 @@
             transition: opacity 0.2s;
         }
         .btn:hover { opacity: 0.85; }
-        .btn-enable { background: #e67e22; color: #fff; }
         .btn-disable { background: #27ae60; color: #fff; }
         .btn-heat { background: #e74c3c; color: #fff; }
         .btn-cold { background: #3498db; color: #fff; }
@@ -134,7 +133,6 @@
             <button class="btn btn-heat" data-action="heat">Keep the pool heated to {{ temp_heat }}°C for 12h</button>
             <button class="btn btn-cold" data-action="cold">Keep the pool at {{ temp_low }}°C for 24h</button>
             <button class="btn btn-cold" data-action="cold_unlimited">Keep the pool between {{ cold_low }} and {{ cold_high }}°C until disabled</button>
-            <button class="btn btn-enable" data-action="enable">Disable automatic control for 12h</button>
         {% endif %}
         {% if heat_estimate_minutes is not none %}
             <span class="override-status" style="width: 100%;">Estimated time to {{ temp_high }}°C: ~{{ heat_estimate_minutes // 60 }}h {{ heat_estimate_minutes % 60 }}min ({{ heat_estimate_time.strftime('%d.%m.%Y %H:%M') }})</span>
