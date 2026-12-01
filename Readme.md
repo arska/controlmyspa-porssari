@@ -2,6 +2,8 @@
 
 Nordpool electricity-price-based temperature control for [Balboa ControlMySpa](https://github.com/arska/controlmyspa) hot tubs. Fetches spot prices directly from [spot-hinta.fi](https://spot-hinta.fi) and heats the spa during the cheapest hours, lowering the temperature during expensive hours.
 
+![Web GUI with pool status, temperature and price chart, override buttons and price schedule](docs/screenshot.png)
+
 ## Features
 
 - **Physics-based heating** — estimates cooling *and* heating rates from temperature history (Newton's law), predicts when the pool will drop below `TEMP_MIN`, and schedules heating during the cheapest hours before that deadline. Blocks are sized from the temperature the pool will have when heating starts, and booking waits while cheaper hours may still publish (spot-hinta releases tomorrow at ~14:00)
