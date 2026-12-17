@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["ruff==0.17.6", "nox", "pylint", "pytest", "pytest-cov", "pyyaml"]
+dev = ["ruff==0.17.7", "nox", "pylint", "pytest", "pytest-cov", "pyyaml"]
 
 [tool.uv]
 # A hacked release is usually found within days. Our own is not waited for.
